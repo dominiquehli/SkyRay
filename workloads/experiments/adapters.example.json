@@ -403,6 +403,7 @@
   },
   "SkyCell": {
     "name": "skycell",
+    "coordinate_type": "binary64",
     "matrix": false,
     "file": "skycell",
     "exe": "",

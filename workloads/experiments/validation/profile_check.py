@@ -31,7 +31,7 @@ def integer(row, name):
     return int(value)
 
 
-def validate(row, profile, backend, output, reference, expected=None, audit=False):
+def validate_fields(row, profile, backend, expected=None, audit=False):
     require(profile in ("timing", "diagnostic") and row["build_profile"] == profile, "Wrong profile")
     require(backend in ("native", "cpu", "gpu"), "Invalid backend")
     for key in ("algorithm", "variant", "n", "d", "input_type", "coordinate_type", "threads_requested", "skyline_n"):
@@ -74,5 +74,9 @@ def validate(row, profile, backend, output, reference, expected=None, audit=Fals
         require(0 < integer(row, "tile_hits") <= count * tiles, "Hit count")
         require(integer(row, "bytes_masks") == 128 * bands * integer(row, "d") * ((n + 31) // 32), "Mask size")
         require(integer(row, "bytes_tile_hits") == 4 * slots * ((tiles + 31) // 32), "Hit buffer size")
+
+
+def validate(row, profile, backend, output, reference, expected=None, audit=False):
+    validate_fields(row, profile, backend, expected, audit)
     require(Path(output).read_bytes() == reference, "Complete IDs differ")
     require(integer(row, "skyline_n") == reference.count(b"\n"), "Reported ID count")

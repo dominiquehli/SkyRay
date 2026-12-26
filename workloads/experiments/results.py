@@ -1,6 +1,6 @@
 """Aggregate completed, verified cells only. All status rows are preserved."""
 from plan import ROOT,read,write,PAR,SEQ,MORE,GPU
-from checks import need,check,digest as filehash
+from checks import need,check,metrics,digest as filehash
 
 import json,sys,statistics as st,math
 from pathlib import Path
@@ -14,27 +14,31 @@ def build(folder,mode='formal'):
     src=folder/'ledger.jsonl'
     cells=read(folder/'plan.csv')
     all_data=read(folder/'datasets.csv')
-    ACCEPTED=json.loads((folder/'identity.json').read_text())['commit']
+    info=json.loads((folder/'identity.json').read_text())
+    ACCEPTED=info['commit']
+    need(info['plan']==cells and info['datasets']==all_data, 'Changed input or plan')
+    campaign=filehash(folder/'identity.json')
     plan={c['cell']:c for c in cells}
     commands=[]
     for l in src.read_text().splitlines() if src.exists() else []:
         r=json.loads(l);k=r['cell'];c=plan[k]
 
+        need(r['campaign']==campaign, 'Changed campaign identity')
         if 'identity' in r:need(r['identity']['mode']==mode and r['identity']['release']==ACCEPTED,'wrong run')
         commands.append({k:r.get(k) for k in ('cell','run','status','started','command','identity','ids_sha256')})
         records[k].append(r)
         ident=r.get('identity',{})
-        record={**c,**{j:r.get(j,'') for j in ('run','phase','started','status','reason','wall_s','ids_sha256','exit_code')},
+        record={**c,**{j:r.get(j,'') for j in ('run','phase','started','status','reason','finished','cpu_list','batch_size','wall_s','ids_sha256','exit_code')},
                 **{j:ident.get(j,'') for j in ('input_sha256','ref_sha256','binary','campaign','release','mode')}}
         record.update({'cli_'+j:v for j,v in r.get('metrics',{}).items()});raw.append(record)
         if r['status']=='OK':
+            need(ident['campaign']==campaign and ident['binary'] in info['binaries'].values(),'Unknown binary')
             need(all(ident['spec'].get(j)==v for j,v in c.items()),'plan changed: '+k)
             need(r['ids_sha256']==ident['ref_sha256'],'ID check failed')
             need((int(c['audit']) and r['phase']=='audit' and r['run']==-1) or
-                 (not int(c['audit']) and ((r['phase']=='warmup' and r['run']==0) or (r['phase']=='measured' and r['run'] in (1,2,3)))),'wrong phase')
-            if r['status']=='OK':
-
-                need(filehash(folder/'raw'/k/str(r['run'])/'first.ids')==r['ids_sha256'],'retained ID output changed')
+                 (not int(c['audit']) and r['phase']=='measured' and r['run'] in (1,2,3)),'wrong phase')
+            need(filehash(folder/'raw'/k/str(r['run'])/'first.ids')==r['ids_sha256'],'retained ID output changed')
+            need(r['metrics']==metrics((folder/'raw'/k/str(r['run'])/'stdout').read_text()),'saved output changed')
             check(ident['spec'],r['metrics'],ident['ref_n'])
             identity=(ident['input_sha256'],ident['ref_sha256'],ident['ref_n'])
             need(seen.setdefault(c['dataset'],identity)==identity,'input mismatch')
@@ -48,7 +52,7 @@ def build(folder,mode='formal'):
         rs=records[c['cell']]
         valid=[x for x in rs if x['status']=='OK'];failed=[x for x in rs if x['status']!='OK']
         timing=[x['metrics'] for x in valid if x['phase']=='measured']
-        audit=bool(int(c['audit']));required=[-1] if audit else [0,1,2,3]
+        audit=bool(int(c['audit']));required=[-1] if audit else [1,2,3]
         status=(failed[0]['status'] if failed else 'PENDING' if not rs else 'INCOMPLETE' if
                 sorted(x['run'] for x in valid)!=required else 'AUDITED' if audit else 'OK')
         z=dict(c,status=status,measured_ok=len(timing),reason=failed[0].get('reason','') if failed else '')
@@ -71,12 +75,15 @@ def build(folder,mode='formal'):
             if z['candidate_n']!='':z['residual_fraction']=z['candidate_n']/int(c['n'])
             if timing:
                 for f in sorted(set.intersection(*(set(m) for m in timing))):
-                    if f.startswith('time_') or f in ('bytes_retained','bytes_gas','bytes_allocation_device_peak','dt','dt_first'):
+                    if f in ('time_build','time_query_first','time_total'):
                         vals=[float(m[f]) for m in timing]
                         z[f]=st.mean(vals);z[f+'_sd']=st.stdev(vals)
                         if f=='time_total':z.update(total_min=min(vals),total_max=max(vals),total_median=st.median(vals))
-                z['peak_bytes_max']=max([float(m['bytes_allocation_device_peak']) for m in timing if m.get('bytes_allocation_device_peak')]+[0]) or ''
+
             if audit:
+                for key in ('time_traversal','time_verify','bytes_allocation_device_peak'):
+                    if key in ms[0]:
+                        z['diagnostic_'+key]=float(ms[0][key])
                 I=z['tile_hits'];n=z['candidate_n']
                 z.update(hit_fraction=I/z['tile_pairs'],hits_per_group=I/z['rays_done'],
                          pairs_excluded_lower=max(0,1-(1024*int(c['bundle'])*I)/(n*n)))
@@ -115,11 +122,11 @@ def build(folder,mode='formal'):
         if x['scope']=='reserve' or mode in ('counters','context'):continue
         tag=x['dataset'];base=val(tag,'main');meta={j:x[j] for j in ('dataset','n','d','dist','scope','anchor','dim','card')}
         for lab,methods in [('Seq',SEQ),('Par3',PAR),('Par6',PAR+MORE),('GPU',GPU),('AllExternal',SEQ+PAR+MORE+GPU)]:
-            planned=[y for y in methods if (tag,y) in by]
+            planned=[y for y in methods if (tag,y) in by and val(tag,y,'status')!='UNSUPPORTED']
             if not planned:continue
             passed=[y for y in planned if ok(tag,y)]
             winner=min(passed,key=lambda y:val(tag,y)) if passed else ''
-            comparisons.append(dict(**meta,family=lab,planned=len(planned),ok=len(passed),complete=int(len(passed)==len(methods)),
+            comparisons.append(dict(**meta,family=lab,planned=len(planned),ok=len(passed),complete=int(len(passed)==len(planned)),
                          winner=winner,best_completed_ms=val(tag,winner),sky_ms=base,
                          speedup_vs_completed=val(tag,winner)/base if winner and base else '',
                          remaining='|'.join(y+'='+val(tag,y,'status') for y in planned if y not in passed)))
@@ -139,11 +146,11 @@ def build(folder,mode='formal'):
                 au='audit' if g==16 else 'audit_'+str(g)
                 if (tag,au) not in by:continue
                 if ok(tag,y) and val(tag,au,'status')=='AUDITED':
-                    for k in ('candidate_n','rays_done','tiles','slots','bytes_masks','bytes_tile_hits'):
+                    for k in ('candidate_n','projection_count','skyline_n','input_sha256','reference_sha256'):
                         need(val(tag,y,k)==val(tag,au,k),'audit mismatch '+tag+'/'+k)
                 effects.append(dict(**meta,g=g,timing=val(tag,y,'status'),audit=val(tag,au,'status'),
-                    **{k:val(tag,y,k) for k in ('time_total','time_build','time_query_first','time_traversal','time_verify','peak_bytes_max')},
-                    **{k:val(tag,au,k) for k in ('candidate_n','rays_done','slots','tiles','tile_hits','tile_pairs','hit_fraction','hits_per_group','pairs_excluded_lower','bytes_masks','bytes_tile_hits')}))
+                    **{k:val(tag,y,k) for k in ('time_total','time_build','time_query_first')},
+                    **{k:val(tag,au,k) for k in ('diagnostic_time_traversal','diagnostic_time_verify','diagnostic_bytes_allocation_device_peak','candidate_n','rays_done','slots','tiles','tile_hits','tile_pairs','hit_fraction','hits_per_group','pairs_excluded_lower','bytes_masks','bytes_tile_hits')}))
     report('WINNERS',comparisons);report('PAIRS',paired);report('GROUPS',effects)
     read_data=all_data
     for name,q in [('MAIN','main'),('CARDINALITY','card'),('DIMENSIONALITY','dim')]:
@@ -168,16 +175,16 @@ def build(folder,mode='formal'):
     report('COVERAGE',[dict(stage=k[0],status=k[1],cells=v) for k,v in sorted(counts.items())])
     if mode=='formal':
         for name,rows in [('real_totals',[z for z in all_data if z['scope']=='real']),('anchors',[z for z in all_data if z['anchor']=='1'])]:
-            L=['% Requires booktabs. Total times in ms. A dash indicates missing coverage.',
+            L=['% Requires booktabs. Best completed total times in ms. See WINNERS.csv for coverage.',
                r'\begin{tabular}{lrrrrr}',r'\toprule',r'Data & $d$ & $N$ & SkyRay & CPU & GPU \\',r'\midrule']
             for row in rows:
                 t=row['dataset']
                 def best(family):
-                    trial=[v for v in comparisons if v['dataset']==t and v['family']==family and v['complete']]
+                    trial=[v for v in comparisons if v['dataset']==t and v['family']==family and v['ok']]
                     return trial[0]['best_completed_ms'] if trial else ''
                 labs=[t.replace('_',r'\_'),str(row['d']),str(row['n'])]
                 cpu=[val(t,k) for k in SEQ+PAR+MORE]
-                times=[val(t,'main'),min(cpu) if all(cpu) else '',best('GPU')]
+                times=[val(t,'main'),min((v for v in cpu if v!=''),default=''),best('GPU')]
                 L.append(' & '.join(labs+[f'{v:.3f}' if v!='' else '--' for v in times])+r' \\')
             L+=[r'\bottomrule',r'\end{tabular}']
             if rows:(out/(name+'.tex')).write_text('\n'.join(L)+'\n')

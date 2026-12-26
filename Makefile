@@ -17,18 +17,18 @@ references: SDI BSkyTree SkyBench SkyCube SkyCell
 SDI BSkyTree SkyBench SkyCube SkyCell:
 	$(MAKE) -C references/$@ BIN="$(abspath $(BIN))" BUILD="$(abspath $(BUILD))/references" $(if $(filter SkyBench,$@),skybench-matrix,all)
 
-reproduce-quick reproduce-full: all references
-	python3 workloads/experiments/benchmark.py --$(patsubst reproduce-%,%,$@)
+reproduce-quick reproduce-full:
+	$(MAKE) SKYRAY_PROFILE=timing all references oracle
+	$(if $(filter reproduce-full,$@),$(MAKE) SKYRAY_PROFILE=diagnostic skyray)
+	python3 -B workloads/experiments/benchmark.py --$(patsubst reproduce-%,%,$@)
 figures:
 	python3 workloads/experiments/redraw.py "$(or $(OUT),results)"
 
 export CUDA_ARCH ?= 89
 export CUDA_HOME ?= /usr/local/cuda
-export SKYRAY_BENCH_BIN := $(abspath $(BIN))
 
 .PHONY: oracle
 oracle: $(BIN)/skyline-oracle
 $(BIN)/skyline-oracle: workloads/experiments/validation/oracle.cpp workloads/experiments/validation/trial.h include/dataset.h
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) -O3 -DNDEBUG -std=c++17 -fno-fast-math -ffp-contract=off -fopenmp -Iinclude $< $(LDFLAGS) -o $@
-reproduce-full: oracle

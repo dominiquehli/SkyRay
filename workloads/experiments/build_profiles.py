@@ -32,10 +32,10 @@ def build(base, tool, profile, jobs):
             f"-DCMAKE_CUDA_HOST_COMPILER={shutil.which(os.environ.get('CUDAHOSTCXX', os.environ.get('CXX', 'c++')))}",
             f"-DOPTIX_ROOT={os.environ['OPTIX_ROOT']}", f"-DSKYRAY_PROFILE={profile}",
             "-DSKYRAY_REFERENCES=ON")
-        run("cmake", "--build", objects, "--parallel", jobs, "--target", "profile-references", "skyray")
+        run("cmake", "--build", objects, "--parallel", jobs, "--target", "profile-references", "skyray", "synthdata")
     else:
         run("make", "-C", root, "-j", jobs, f"SKYRAY_PROFILE={profile}",
-            f"BUILD={objects / 'obj'}", f"BIN={dest}", "skyray", "references", "oracle")
+            f"BUILD={objects / 'obj'}", f"BIN={dest}", "skyray", "references", "oracle", "synthdata")
 
 
 if __name__ == "__main__":

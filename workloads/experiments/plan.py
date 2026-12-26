@@ -30,10 +30,13 @@ def make(real=None):
         for x in read(real):
             if x['enable']!='1': continue
             import re
-            assert re.fullmatch(r'R_[a-zA-Z0-9_]+',x['dataset'])
-            assert int(x['d'])>=3 and int(x['n'])>0 and x['file'] and x['source'] and x['directions']
-            assert all(re.fullmatch('[a-f0-9]{64}',x[k]) for k in ('input_sha256','ref_sha256'))
-            assert 0<int(x['ref_n'])<=int(x['n'])
+            if not re.fullmatch(r'R_[a-zA-Z0-9_]+', x['dataset']):
+                raise ValueError('Invalid dataset identifier')
+            if not (int(x['d']) >= 3 and int(x['n']) > 0 and x['file'] and x['source'] and x['directions']):
+                raise ValueError('Incomplete dataset registration')
+            if not (all(re.fullmatch('[a-f0-9]{64}',x[k]) for k in ('input_sha256','ref_sha256'))
+                    and 0 < int(x['ref_n']) <= int(x['n'])):
+                raise ValueError('Invalid input or reference identity')
             data.append(dict(dataset=x['dataset'],file=x['file'],dist='REAL',d=int(x['d']),n=int(x['n']),anchor=0,
                      card=0,dim=0,scope='real',seed='',input_sha256=x['input_sha256'],ref_sha256=x['ref_sha256'],ref_n=x['ref_n']))
     assert len({x['dataset'] for x in data})==len(data)
@@ -55,7 +58,7 @@ def make(real=None):
             tasks.append(dict(cell=key,stage=stage,dataset=tag,dist=x['dist'],n=n,d=d,anchor=focus,algorithm=algo,
                  role=contrast,worker=worker,threads=threads,method=method,sample_size=size,seed=seed if size is not None else '',
                  bundle=g,cap=cap if g is not None else '',effective_a=min(a,cap) if g else '',
-                 warmups=0 if audit else 1,measured=0 if audit else 3,audit=int(audit),
+                 warmups=0,measured=0 if audit else 3,audit=int(audit),
                  deadline_s=600,argv=json.dumps(opt,separators=(',',':'))))
         def gr(stage,name,sz=256,**kw):
             job(stage,name,'sample-selective',size=sz,**({'g':16}|kw))

@@ -105,12 +105,12 @@ axis(axs[3],'Hits (%)  ·  d',dims);axs[3].set_ylim(bottom=0)
 save(f,axs,'breakdown_2M')
 for key in ('group','card','memory'):
     f,axs=frame()
-    for a,d in zip(axs,[3,6,12,24] if key in ['card','memory'] else dims):
-        xs=[1,4,8,16,32,64] if key=='group' else [1,2,4,6,8]
+    for a,d in zip(axs,[3,6,12,24] if key=='card' else dims):
+        xs=[1,4,8,16,32,64] if key=='group' else [2] if key=='memory' else [1,2,4,6,8]
         for i,w in enumerate(dist):
             if key=='group':y=[val(d,2,w,'main' if x==16 else 'group_'+str(x)) for x in xs]
             elif key=='card':y=[val(d,x,w) for x in xs]
-            else:y=[val(d,x,w,m='peak_bytes_max')/2**30 for x in xs]
+            else:y=[val(d,x,w,'audit','diagnostic_bytes_allocation_device_peak')/2**30 for x in xs]
             line(a,range(len(xs)),y,i,w)
         axis(a,str(d)+'D  ·  '+('Group size' if key=='group' else 'N (millions)'),xs,key=='card')
     axs[0].set_ylabel('Peak (GiB)' if key=='memory' else 'Total time (ms)')
