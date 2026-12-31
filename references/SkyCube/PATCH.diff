@@ -1,0 +1,326 @@
+diff --git a/src/sdsc/skyAlign.cuh b/src/sdsc/skyAlign.cuh
+--- a/src/sdsc/skyAlign.cuh
++++ b/src/sdsc/skyAlign.cuh
+@@ -8,6 +8,7 @@
+ #ifndef SKYALIGN_H_
+ #define SKYALIGN_H_
+ #include <cuda.h>
++#include "../../stages.h"
+ #include <cuda_runtime_api.h>
+ #include <vector>
+ #include "../utilities/gpu_struct.h"
+@@ -26,9 +27,9 @@
+ 
+ template <int dimensions>
+ void skyalign(int full_dimensions, int datasize, std::vector<int> *dimension_set,
+-		std::vector<unsigned int> *result, std::vector<unsigned int> *extended_sky, std::vector<unsigned int> *working_set, const SDSCGpu &conf) {
++		std::vector<unsigned int> *result, std::vector<unsigned int> *extended_sky, std::vector<unsigned int> *working_set, SDSCGpu &conf, SkyAlignStages &stages) {
+ 
+-	cudaSetDevice(conf.device);
++	SkyAlignStages::check(cudaSetDevice(conf.device));
+ 
+ 	int new_data_size = datasize;
+ 	std::set<int> dominated;
+@@ -36,14 +37,21 @@
+ 	dim3 dimGridI((new_data_size/dim_x)+1, 1);
+ 	dim3 dimBlockI(dim_x,1,1);
+ 	cudaDeviceProp deviceProp;
+-	cudaGetDeviceProperties(&deviceProp, 0);
++	SkyAlignStages::check(cudaGetDeviceProperties(&deviceProp, 0));
+ 	int sm_per_block = deviceProp.sharedMemPerMultiprocessor;
+ 	int blocks = deviceProp.maxThreadsPerMultiProcessor/dim_x;
+ 	int sm_configuration = (sm_per_block/blocks);
+ 	int sm_int_capacity = sm_configuration/4;
+ 	sm_int_capacity = sm_int_capacity/(dim_x/32);
+-	cudaMemcpyToSymbol(const_dimensions, dimension_set->data(),
+-			sizeof(int) * dimensions);
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
++	SkyAlignStages::check(cudaMemcpyToSymbol(const_dimensions, dimension_set->data(),
++			sizeof(int) * dimensions));
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_host_device);
++	stages.bytes_host_device += sizeof(int) * dimensions;
++#endif
+ 
+ 
+ 
+@@ -54,21 +62,45 @@
+ 	thrust::device_ptr<int> index_ptr(conf.d_index_org);
+ 
+ 	if(full_dimensions == dimensions){
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 		set_original_index<<<dimGridI, dimBlockI>>>(conf.d_index_org, datasize);
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
+ 	} else {
+-		cudaMemcpy(conf.d_index_org, working_set->data(), datasize*sizeof(int),
++		stages.copy(conf.d_index_org, working_set->data(), datasize*sizeof(int),
+ 				cudaMemcpyHostToDevice);
+ 	}
+-	cudaDeviceSynchronize();
++	SkyAlignStages::check(cudaDeviceSynchronize());
+ 
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 	generate_max_pitch<<<dimGridI,dimBlockI>>>(conf.d_data, conf.d_index_org, conf.column_stored, dimensions, new_data_size, conf.data_pitch);
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 	float min = thrust::reduce(col_ptr, col_ptr + new_data_size,
+ 			10000.0f,
+ 			thrust::minimum<float>());
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 	max_prune<<<dimGridI,dimBlockI>>>(conf.d_data, conf.d_index_org, dimensions, new_data_size, conf.data_pitch,min);
+-	cudaMemcpy(conf.h_index_org,conf.d_index_org,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
++	stages.copy(conf.h_index_org,conf.d_index_org,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+ 
+-	cudaDeviceSynchronize();
++	SkyAlignStages::check(cudaDeviceSynchronize());
+ 	//reduce based on pruning
+ 	int count = 0;
+ 	int new_index = 0;
+@@ -81,26 +113,51 @@
+ 		}
+ 	}
+ 	new_data_size = new_index;
++	if (new_data_size == 0) return;
+ 	dimGridI.x = (new_data_size/dim_x)+1;
+ 
+-	cudaMemcpy(conf.d_index_org,conf.h_index_org,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
++	stages.copy(conf.d_index_org,conf.h_index_org,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
+ 
+-	cudaDeviceSynchronize();
++	SkyAlignStages::check(cudaDeviceSynchronize());
+ 
+ 	for(int i = 0; i < dimensions; i++){
+ 
+ 		//transpose the i'th dimension
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 		copy_dimension_pitch<<<dimGridI,dimBlockI>>>(conf.column_stored,conf.d_index_org,conf.d_data,new_data_size,conf.data_pitch,i);
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
+ 		//sort in the i'th dimension:
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 		thrust::sort(col_ptr, col_ptr+new_data_size);
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_sort);
++#endif
+ 		//record rank
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 		record_median_3<<<1,1>>>(conf.column_stored,conf.pivot,new_data_size,i,dimensions);
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
+ 	}
+ 
+ 	//we use optimized version for one dimension
+ 	if(dimensions == 1){
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 		compute_single_d<<<dimGridI,dimBlockI>>>(conf.column_stored,conf.d_index_org,conf.d_data,new_data_size,conf.data_pitch,0);
+-		cudaMemcpy(conf.h_index_org,conf.d_index_org,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
++		stages.copy(conf.h_index_org,conf.d_index_org,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+ 		for(int i = 0; i < new_data_size; i++){
+ 			if(conf.h_index_org[i] != -1){
+ 				result->push_back(conf.h_index_org[i]);
+@@ -109,11 +166,23 @@
+ 		return;
+ 	} else {
+ 
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 		distribute_pitch_two_level_median<<<dimGridI, dimBlockI>>>(conf.d_index_org,conf.d_new_order,conf.second_level,dimensions,conf.d_data,new_data_size,conf.data_pitch,conf.pivot);
+-
+-		cudaDeviceSynchronize();
+-
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
++
++		SkyAlignStages::check(cudaDeviceSynchronize());
++
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 		thrust::sort_by_key(dist_ptr, dist_ptr+new_data_size, thrust::make_zip_iterator(thrust::make_tuple(index_ptr,slevel_ptr)));
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_sort);
++#endif
+ 
+ 		//record:
+ 		//1. record the binary of each group
+@@ -122,8 +191,8 @@
+ 		std::vector<int> binaries;
+ 		std::vector<int> sizes;
+ 		std::vector<int> start_index;
+-		cudaMemcpy(conf.h_new_order,conf.d_new_order,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+-		cudaDeviceSynchronize();
++		stages.copy(conf.h_new_order,conf.d_new_order,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
++		SkyAlignStages::check(cudaDeviceSynchronize());
+ 
+ 		int mypart_start = 0;
+ 		for(int i = 1; i < new_data_size; i++){
+@@ -178,10 +247,16 @@
+ 				conf.h_new_order[new_index_pos++] = start_index[levels[i].second]+j;
+ 			}
+ 		}
+-		cudaMemcpy(conf.d_new_order,conf.h_new_order,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
++		stages.copy(conf.d_new_order,conf.h_new_order,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
+ 
+ 		//3. Physically reorder the index arrays according the partitioning.
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 		data_reorganize_pitch_two_level_index_db<<<dimGridI,dimBlockI>>>(conf.d_new_order, conf.second_level,conf.second_level_sorted,conf.d_index_org,conf.d_index_org_db, new_data_size);
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
+ 
+ 		std::vector<int> blocks_array;
+ 		std::vector<int> blocks_internal_array;
+@@ -195,14 +270,14 @@
+ 			}
+ 		}
+ 		//alloc as needed
+-		cudaMalloc((void**) &conf.d_sizes, sizes_sorted.size()*sizeof(int));
+-		cudaMalloc((void**) &conf.d_binaries, sizes_sorted.size()*sizeof(int));
+-		cudaMalloc((void**) &conf.d_start_index, sizes_sorted.size()*sizeof(int));
++		SkyAlignStages::check(cudaMalloc((void**) &conf.d_sizes, sizes_sorted.size()*sizeof(int)));
++		SkyAlignStages::check(cudaMalloc((void**) &conf.d_binaries, sizes_sorted.size()*sizeof(int)));
++		SkyAlignStages::check(cudaMalloc((void**) &conf.d_start_index, sizes_sorted.size()*sizeof(int)));
+ 
+ 		//transfer the needed information
+-		cudaMemcpy(conf.d_sizes,sizes_sorted.data(),sizes_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+-		cudaMemcpy(conf.d_start_index,start_index_sorted.data(),start_index_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+-		cudaMemcpy(conf.d_binaries,binaries_sorted.data(),binaries_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
++		stages.copy(conf.d_sizes,sizes_sorted.data(),sizes_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
++		stages.copy(conf.d_start_index,start_index_sorted.data(),start_index_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
++		stages.copy(conf.d_binaries,binaries_sorted.data(),binaries_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+ 
+ 		bool done = false;
+ 		int* second_level_a = conf.second_level_sorted;
+@@ -214,24 +289,30 @@
+ 			dim3 dimGridG((new_data_size/dim_x)+1,1,1);
+ 			dim3 dimBlockG(dim_x,1,1);
+ 
+-			cudaDeviceSynchronize();
++			SkyAlignStages::check(cudaDeviceSynchronize());
+ 			int full_counter = 0;
+ 			for(int j = 0; j < binaries_sorted.size(); j++){
+ 				for(int k = 0; k < sizes_sorted[j]; k++){
+ 					conf.h_new_order[full_counter++] = j;
+ 				}
+ 			}
+-			cudaMemcpy(conf.d_new_order,conf.h_new_order,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
++			stages.copy(conf.d_new_order,conf.h_new_order,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 			total_pruning_moved_data_templated_pitch_two_level_full_warps<dimensions><<<dimGridG, dimBlockG>>>(conf.d_binaries,conf.d_new_order,conf.d_index_org_db,
+ 					second_level_a,conf.d_sizes,conf.d_start_index,conf.d_data,new_data_size,conf.data_pitch,max_level);
+-
+-			cudaMemcpy(conf.h_new_order,conf.d_new_order,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+-			cudaMemcpy(conf.h_index_org_db,conf.d_index_org_db,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+-			cudaDeviceSynchronize();
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
++
++			stages.copy(conf.h_new_order,conf.d_new_order,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
++			stages.copy(conf.h_index_org_db,conf.d_index_org_db,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
++			SkyAlignStages::check(cudaDeviceSynchronize());
+ 			int i = 0;
+ 			int last_count = __builtin_popcount(binaries_sorted[0]);
+ 			//store the results for the points we are done processsing
+-			for( ; last_count == __builtin_popcount(binaries_sorted[i]) && i < binaries_sorted.size(); i++){
++			for( ; i < binaries_sorted.size() && last_count == __builtin_popcount(binaries_sorted[i]); i++){
+ 				for(int j = start_index_sorted[i]; j < start_index_sorted[i]+sizes_sorted[i]; j++){
+ 					if(conf.h_index_org_db[j] != -1){
+ 						//we are not strictly dominated
+@@ -247,7 +328,7 @@
+ 			int new_partitions_count = 0;
+ 			int new_index = 0;
+ 			max_level = 0;
+-			last_count = __builtin_popcount(binaries_sorted[i]);
++			if (i < binaries_sorted.size()) last_count = __builtin_popcount(binaries_sorted[i]);
+ 			for( ; i < binaries_sorted.size(); i++){
+ 				int next_size = 0;
+ 				int next_start = new_index;
+@@ -288,32 +369,38 @@
+ 			if(new_data_size == 0){
+ 				done = true;
+ 			} else {
+-				cudaMemcpy(conf.d_new_order,conf.h_new_order,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
++				stages.copy(conf.d_new_order,conf.h_new_order,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
+ 				dim3 dimGridR((new_data_size/dim_x)+1, 1);
+ 				dim3 dimBlockR(dim_x,1,1);
+ 				//reorganize the data wrt dh_new_order
++#ifndef SKYRAY_TIMING
++	stages.begin();
++#endif
+ 				data_reduction_kernel_pitch_two_level<<<dimGridR,dimBlockR>>>(conf.d_new_order,
+ 						new_data_size,second_level_a,second_level_b);
++#ifndef SKYRAY_TIMING
++	stages.end(stages.time_kernel);
++#endif
+ 				//switch buffers
+-				cudaDeviceSynchronize();
++				SkyAlignStages::check(cudaDeviceSynchronize());
+ 				int* temp_i = second_level_a;
+ 				second_level_a = second_level_b;
+ 				second_level_b = temp_i;
+ 
+-				cudaMemcpy(conf.d_sizes,sizes_sorted.data(),sizes_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
++				stages.copy(conf.d_sizes,sizes_sorted.data(),sizes_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+ 
+-				cudaMemcpy(conf.d_start_index,start_index_sorted.data(),start_index_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
++				stages.copy(conf.d_start_index,start_index_sorted.data(),start_index_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+ 
+-				cudaMemcpy(conf.d_binaries,binaries_sorted.data(),binaries_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
++				stages.copy(conf.d_binaries,binaries_sorted.data(),binaries_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+ 
+-				cudaMemcpy(conf.d_index_org_db,conf.h_index_org_db,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
++				stages.copy(conf.d_index_org_db,conf.h_index_org_db,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
+ 			}
+-			cudaDeviceSynchronize();
++			SkyAlignStages::check(cudaDeviceSynchronize());
+ 
+ 		}
+-		cudaFree(conf.d_sizes);
+-		cudaFree(conf.d_binaries);
+-		cudaFree(conf.d_start_index);
++		SkyAlignStages::check(cudaFree(conf.d_sizes));
++		SkyAlignStages::check(cudaFree(conf.d_binaries));
++		SkyAlignStages::check(cudaFree(conf.d_start_index));
+ 	}
+ }
+ 

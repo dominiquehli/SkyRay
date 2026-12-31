@@ -1,0 +1,80 @@
+diff --git a/BSkyTreeP.cpp b/BSkyTreeP.cpp
+--- a/BSkyTreeP.cpp
++++ b/BSkyTreeP.cpp
+@@ -171,15 +171,17 @@ bool FilterPoint(Point &CPoint, vector<int> &AttList, SNode &SkyNode) {
+ #endif
+ 
+   ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
++  bool strictly_better = false;
+   int nLattice = 0, nPruned = (1 << nNumAtt) - 1;
+   for (int nAttID = 0; nAttID < nNumAtt; nAttID++) {
+     nCurAtt = AttList[nAttID];
++    if (SPoint[nCurAtt] < CPoint[nCurAtt]) strictly_better = true;
+     if (SPoint[nCurAtt] <= CPoint[nCurAtt])
+       nLattice |= 1 << nAttID;
+   }
+   ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
+-  if (nLattice == nPruned)
++  if (nLattice == nPruned && strictly_better)
+     return false;
+   else {
+     if (SkyNode.nNumChild > 0) {
+diff --git a/Common.cpp b/Common.cpp
+--- a/Common.cpp
++++ b/Common.cpp
+@@ -1,7 +1,9 @@
+ #include "Common.h"
+ 
+ int nGlobalAtt;
++#ifndef SKYRAY_TIMING
+ unsigned long long nGMeasure;
++#endif
+ vector<int> GlobalAttList;
+ 
+ bool ComparePointID(Point FirPoint, Point SecPoint) {
+diff --git a/Common.h b/Common.h
+--- a/Common.h
++++ b/Common.h
+@@ -4,7 +4,9 @@
+ #define BITSET 24
+ #define RAND_PARAMETER 2
+ #define TOP_K 100
++#ifndef SKYRAY_TIMING
+ #define MEASURE
++#endif
+ 
+ // Synthetic dataset parameters
+ #define NUM_OF_DATA 5
+@@ -41,7 +43,9 @@ using namespace std;
+ typedef double *Point;
+ 
+ extern int nGlobalAtt;
++#ifndef SKYRAY_TIMING
+ extern unsigned long long nGMeasure;
++#endif
+ extern vector<int> GlobalAttList;
+ 
+ bool ComparePointID(Point FirPoint, Point SecPoint);
+diff --git a/PivotSelection.cpp b/PivotSelection.cpp
+--- a/PivotSelection.cpp
++++ b/PivotSelection.cpp
+@@ -229,15 +229,17 @@ bool EvaluatePoint(vector<int>& AttList, int nCPos, vector<Point>& PointList)
+ 
+ 		///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+ 		SPoint = PointList[nPnt];
++		bool strictly_worse = false;
+ 		for (nAttID = 0; nAttID < nNumAtt; nAttID++)
+ 		{
+ 			nCurAtt = AttList[nAttID];
++			if (SPoint[nCurAtt] < CPoint[nCurAtt]) strictly_worse = true;
+ 			if (CPoint[nCurAtt] < SPoint[nCurAtt])
+ 				break;
+ 		}
+ 		///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+ 
+-		if (nAttID == nNumAtt)
++		if (nAttID == nNumAtt && strictly_worse)
+ 		{
+ 			bSkyline = false;
+ 			break;

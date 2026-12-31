@@ -1,0 +1,1031 @@
+diff --git a/src/sdsc/skyAlign.cuh b/src/sdsc/skyAlign.cuh
+--- a/src/sdsc/skyAlign.cuh
++++ b/src/sdsc/skyAlign.cuh
+@@ -8,6 +8,7 @@
+ #ifndef SKYALIGN_H_
+ #define SKYALIGN_H_
+ #include <cuda.h>
++#include "../../../stages.h"
+ #include <cuda_runtime_api.h>
+ #include <vector>
+ #include "../utilities/gpu_struct.h"
+@@ -16,310 +17,219 @@
+ #include "../utilities/instrumentation.h"
+ 
+ #include <algorithm>
++#include <limits>
+ #include <thrust/sort.h>
+ #include <thrust/device_ptr.h>
+-#include <set>
+-#include <cstdio>
+-inline bool comparator_of_mine(std::pair<int, int> left ,std::pair<int, int> right) {
+-	return  __builtin_popcount(left.first) < __builtin_popcount(right.first);
++#include <thrust/transform.h>
++#include <thrust/reduce.h>
++#include <cub/device/device_radix_sort.cuh>
++#include <thrust/copy.h>
++#include <thrust/iterator/counting_iterator.h>
++#include <thrust/remove.h>
++#include <thrust/scan.h>
++#include <thrust/execution_policy.h>
++#include <cstdint>
++
++namespace skyalign_improved {
++using Word = std::uint64_t;
++using Stages = SkyAlignStages;
++
++// Only the order between different partitions of the same level is unspecified.
++// The low word breaks this tie. Stable sorting preserves all within-partition IDs.
++__global__ void pack(const Mask *median, const Mask *quartile, const int *ids,
++                     Word *keys, Word *values, int n) {
++  int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= n) return;
++  keys[i] = (Word(__popc(median[i])) << 32) | median[i];
++  values[i] = (Word(quartile[i]) << 32) | Mask(ids[i]);
+ }
+ 
+-template <int dimensions>
+-void skyalign(int full_dimensions, int datasize, std::vector<int> *dimension_set,
+-		std::vector<unsigned int> *result, std::vector<unsigned int> *extended_sky, std::vector<unsigned int> *working_set, const SDSCGpu &conf) {
+-
+-	cudaSetDevice(conf.device);
+-
+-	int new_data_size = datasize;
+-	std::set<int> dominated;
+-	int dim_x = 128;
+-	dim3 dimGridI((new_data_size/dim_x)+1, 1);
+-	dim3 dimBlockI(dim_x,1,1);
+-	cudaDeviceProp deviceProp;
+-	cudaGetDeviceProperties(&deviceProp, 0);
+-	int sm_per_block = deviceProp.sharedMemPerMultiprocessor;
+-	int blocks = deviceProp.maxThreadsPerMultiProcessor/dim_x;
+-	int sm_configuration = (sm_per_block/blocks);
+-	int sm_int_capacity = sm_configuration/4;
+-	sm_int_capacity = sm_int_capacity/(dim_x/32);
+-	cudaMemcpyToSymbol(const_dimensions, dimension_set->data(),
+-			sizeof(int) * dimensions);
+-
+-
+-
+-
+-	thrust::device_ptr<int> dist_ptr(conf.d_new_order);
+-	thrust::device_ptr<int> slevel_ptr(conf.second_level);
+-	thrust::device_ptr<float> col_ptr(conf.column_stored);
+-	thrust::device_ptr<int> index_ptr(conf.d_index_org);
+-
+-	if(full_dimensions == dimensions){
+-		set_original_index<<<dimGridI, dimBlockI>>>(conf.d_index_org, datasize);
+-	} else {
+-		cudaMemcpy(conf.d_index_org, working_set->data(), datasize*sizeof(int),
+-				cudaMemcpyHostToDevice);
+-	}
+-	cudaDeviceSynchronize();
+-
+-	generate_max_pitch<<<dimGridI,dimBlockI>>>(conf.d_data, conf.d_index_org, conf.column_stored, dimensions, new_data_size, conf.data_pitch);
+-	float min = thrust::reduce(col_ptr, col_ptr + new_data_size,
+-			10000.0f,
+-			thrust::minimum<float>());
+-	max_prune<<<dimGridI,dimBlockI>>>(conf.d_data, conf.d_index_org, dimensions, new_data_size, conf.data_pitch,min);
+-	cudaMemcpy(conf.h_index_org,conf.d_index_org,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+-
+-	cudaDeviceSynchronize();
+-	//reduce based on pruning
+-	int count = 0;
+-	int new_index = 0;
+-	for(int i = 0; i < new_data_size; i++){
+-		if(conf.h_index_org[i] != -1){
+-			conf.h_index_org[new_index] = conf.h_index_org[i];
+-			new_index++;
+-		} else {
+-			count++;
+-		}
+-	}
+-	new_data_size = new_index;
+-	dimGridI.x = (new_data_size/dim_x)+1;
+-
+-	cudaMemcpy(conf.d_index_org,conf.h_index_org,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
+-
+-	cudaDeviceSynchronize();
+-
+-	for(int i = 0; i < dimensions; i++){
+-
+-		//transpose the i'th dimension
+-		copy_dimension_pitch<<<dimGridI,dimBlockI>>>(conf.column_stored,conf.d_index_org,conf.d_data,new_data_size,conf.data_pitch,i);
+-		//sort in the i'th dimension:
+-		thrust::sort(col_ptr, col_ptr+new_data_size);
+-		//record rank
+-		record_median_3<<<1,1>>>(conf.column_stored,conf.pivot,new_data_size,i,dimensions);
+-	}
+-
+-	//we use optimized version for one dimension
+-	if(dimensions == 1){
+-		compute_single_d<<<dimGridI,dimBlockI>>>(conf.column_stored,conf.d_index_org,conf.d_data,new_data_size,conf.data_pitch,0);
+-		cudaMemcpy(conf.h_index_org,conf.d_index_org,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+-		for(int i = 0; i < new_data_size; i++){
+-			if(conf.h_index_org[i] != -1){
+-				result->push_back(conf.h_index_org[i]);
+-			}
+-		}
+-		return;
+-	} else {
+-
+-		distribute_pitch_two_level_median<<<dimGridI, dimBlockI>>>(conf.d_index_org,conf.d_new_order,conf.second_level,dimensions,conf.d_data,new_data_size,conf.data_pitch,conf.pivot);
+-
+-		cudaDeviceSynchronize();
+-
+-		thrust::sort_by_key(dist_ptr, dist_ptr+new_data_size, thrust::make_zip_iterator(thrust::make_tuple(index_ptr,slevel_ptr)));
+-
+-		//record:
+-		//1. record the binary of each group
+-		//2. record the size of each group
+-		//3. record the start index of each group
+-		std::vector<int> binaries;
+-		std::vector<int> sizes;
+-		std::vector<int> start_index;
+-		cudaMemcpy(conf.h_new_order,conf.d_new_order,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+-		cudaDeviceSynchronize();
+-
+-		int mypart_start = 0;
+-		for(int i = 1; i < new_data_size; i++){
+-
+-			if( conf.h_new_order[mypart_start] != conf.h_new_order[i] ){
+-				// Push on combined partition.
+-				start_index.push_back( mypart_start );
+-				sizes.push_back( i - mypart_start );
+-				binaries.push_back( conf.h_new_order[ mypart_start ] );
+-
+-				// Reset partition values for next group.
+-				mypart_start = i;
+-			}
+-		}
+-
+-		if( new_data_size - mypart_start ) {
+-			start_index.push_back( mypart_start );
+-			sizes.push_back( new_data_size - mypart_start );
+-			binaries.push_back( conf.h_new_order[ mypart_start ] );
+-		}
+-
+-		//sort binaries in level wise order
+-		std::vector<std::pair<int, int> > levels;
+-
+-
+-		for(int i = 0; i < binaries.size(); i++){
+-			levels.push_back(std::pair<int,int>(binaries[i],i));
+-		}
+-
+-		std::sort(levels.begin(), levels.end(), comparator_of_mine);
+-
+-		std::vector<int> binaries_sorted;
+-		std::vector<int> sizes_sorted;
+-		std::vector<int> start_index_sorted;
+-
+-		int new_index_pos = 0;
+-		int max_level = 0;
+-		int pop_count = __builtin_popcount(binaries[levels[0].second]);
+-		for(int i = 0; i < levels.size(); i++){
+-			if(pop_count == __builtin_popcount(binaries[levels[i].second])){
+-				max_level++;
+-
+-			}
+-			binaries_sorted.push_back(binaries[levels[i].second]);
+-			sizes_sorted.push_back(sizes[levels[i].second]);
+-			start_index_sorted.push_back(new_index_pos);
+-
+-			for(int j = 0; j < sizes[levels[i].second]; ++j) {
+-
+-				//start_index[levels[i].second]+j is index in the logically sorted order.
+-				//We record into dh_new_order, so that we can make the physical organization of the data match the logical.
+-				conf.h_new_order[new_index_pos++] = start_index[levels[i].second]+j;
+-			}
+-		}
+-		cudaMemcpy(conf.d_new_order,conf.h_new_order,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
+-
+-		//3. Physically reorder the index arrays according the partitioning.
+-		data_reorganize_pitch_two_level_index_db<<<dimGridI,dimBlockI>>>(conf.d_new_order, conf.second_level,conf.second_level_sorted,conf.d_index_org,conf.d_index_org_db, new_data_size);
+-
+-		std::vector<int> blocks_array;
+-		std::vector<int> blocks_internal_array;
+-
+-		for(int i = 0; i < binaries_sorted.size(); i++){
+-			//32 is the warp size
+-			int blocks = ceil((float)sizes_sorted[i]/32.0f);
+-			for(int j = 0; j < blocks; j++){
+-				blocks_array.push_back(i);
+-				blocks_internal_array.push_back(j);
+-			}
+-		}
+-		//alloc as needed
+-		cudaMalloc((void**) &conf.d_sizes, sizes_sorted.size()*sizeof(int));
+-		cudaMalloc((void**) &conf.d_binaries, sizes_sorted.size()*sizeof(int));
+-		cudaMalloc((void**) &conf.d_start_index, sizes_sorted.size()*sizeof(int));
+-
+-		//transfer the needed information
+-		cudaMemcpy(conf.d_sizes,sizes_sorted.data(),sizes_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+-		cudaMemcpy(conf.d_start_index,start_index_sorted.data(),start_index_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+-		cudaMemcpy(conf.d_binaries,binaries_sorted.data(),binaries_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+-
+-		bool done = false;
+-		int* second_level_a = conf.second_level_sorted;
+-		int* second_level_b = conf.second_level;
+-
+-		int round_number = 1;
+-		while(!done){
+-
+-			dim3 dimGridG((new_data_size/dim_x)+1,1,1);
+-			dim3 dimBlockG(dim_x,1,1);
+-
+-			cudaDeviceSynchronize();
+-			int full_counter = 0;
+-			for(int j = 0; j < binaries_sorted.size(); j++){
+-				for(int k = 0; k < sizes_sorted[j]; k++){
+-					conf.h_new_order[full_counter++] = j;
+-				}
+-			}
+-			cudaMemcpy(conf.d_new_order,conf.h_new_order,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
+-			total_pruning_moved_data_templated_pitch_two_level_full_warps<dimensions><<<dimGridG, dimBlockG>>>(conf.d_binaries,conf.d_new_order,conf.d_index_org_db,
+-					second_level_a,conf.d_sizes,conf.d_start_index,conf.d_data,new_data_size,conf.data_pitch,max_level);
+-
+-			cudaMemcpy(conf.h_new_order,conf.d_new_order,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+-			cudaMemcpy(conf.h_index_org_db,conf.d_index_org_db,new_data_size*sizeof(int),cudaMemcpyDeviceToHost);
+-			cudaDeviceSynchronize();
+-			int i = 0;
+-			int last_count = __builtin_popcount(binaries_sorted[0]);
+-			//store the results for the points we are done processsing
+-			for( ; last_count == __builtin_popcount(binaries_sorted[i]) && i < binaries_sorted.size(); i++){
+-				for(int j = start_index_sorted[i]; j < start_index_sorted[i]+sizes_sorted[i]; j++){
+-					if(conf.h_index_org_db[j] != -1){
+-						//we are not strictly dominated
+-						if(conf.h_new_order[j] != -1 && dominated.find(conf.h_index_org_db[j]) == dominated.end()) {
+-							//we are not dominated
+-							result->push_back(conf.h_index_org_db[j]);
+-						} else {
+-							extended_sky->push_back(conf.h_index_org_db[j]);
+-						}
+-					}
+-				}
+-			}
+-			int new_partitions_count = 0;
+-			int new_index = 0;
+-			max_level = 0;
+-			last_count = __builtin_popcount(binaries_sorted[i]);
+-			for( ; i < binaries_sorted.size(); i++){
+-				int next_size = 0;
+-				int next_start = new_index;
+-				int next_binary = binaries_sorted[i];
+-				for(int j = start_index_sorted[i]; j < start_index_sorted[i]+sizes_sorted[i]; j++){
+-					if(conf.h_index_org_db[j] != -1){
+-						//we were not strictly dominated
+-						conf.h_index_org_db[new_index] = conf.h_index_org_db[j];
+-						if(conf.h_new_order[j] == -1) {
+-							//we were dominated
+-							dominated.insert(conf.h_index_org_db[j]);
+-						}
+-						conf.h_new_order[new_index] = j;
+-						new_index++;
+-						next_size++;
+-					}
+-				}
+-				if(next_size != 0){
+-					//nonempty partition
+-					if(__builtin_popcount(binaries_sorted[i]) == last_count){
+-						max_level++;
+-					}
+-
+-					binaries_sorted[new_partitions_count] = next_binary;
+-					start_index_sorted[new_partitions_count] = next_start;
+-					sizes_sorted[new_partitions_count] = next_size;
+-					new_partitions_count++;
+-				}
+-			}
+-			round_number++;
+-
+-
+-			new_data_size = new_index;
+-			binaries_sorted.resize(new_partitions_count);
+-			start_index_sorted.resize(new_partitions_count);
+-			sizes_sorted.resize(new_partitions_count);
+-
+-			if(new_data_size == 0){
+-				done = true;
+-			} else {
+-				cudaMemcpy(conf.d_new_order,conf.h_new_order,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
+-				dim3 dimGridR((new_data_size/dim_x)+1, 1);
+-				dim3 dimBlockR(dim_x,1,1);
+-				//reorganize the data wrt dh_new_order
+-				data_reduction_kernel_pitch_two_level<<<dimGridR,dimBlockR>>>(conf.d_new_order,
+-						new_data_size,second_level_a,second_level_b);
+-				//switch buffers
+-				cudaDeviceSynchronize();
+-				int* temp_i = second_level_a;
+-				second_level_a = second_level_b;
+-				second_level_b = temp_i;
+-
+-				cudaMemcpy(conf.d_sizes,sizes_sorted.data(),sizes_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+-
+-				cudaMemcpy(conf.d_start_index,start_index_sorted.data(),start_index_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+-
+-				cudaMemcpy(conf.d_binaries,binaries_sorted.data(),binaries_sorted.size()*sizeof(int),cudaMemcpyHostToDevice);
+-
+-				cudaMemcpy(conf.d_index_org_db,conf.h_index_org_db,new_data_size*sizeof(int),cudaMemcpyHostToDevice);
+-			}
+-			cudaDeviceSynchronize();
+-
+-		}
+-		cudaFree(conf.d_sizes);
+-		cudaFree(conf.d_binaries);
+-		cudaFree(conf.d_start_index);
+-	}
++__global__ void boundaries(const Word *keys, const Word *values, int *groups,
++                           int *ids, Mask *quartile, int n) {
++  int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= n) return;
++  groups[i] = i && keys[i] != keys[i - 1];
++  ids[i] = int(Mask(values[i]));
++  quartile[i] = Mask(values[i] >> 32);
+ }
+ 
++__global__ void partitions(const Word *keys, const int *groups, Mask *median,
++                           int *starts, int *ends, int *level, int n) {
++  int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= n) return;
++  int g = groups[i];
++  if (!i || groups[i - 1] != g) {
++    starts[g] = i;
++    median[g] = Mask(keys[i]);
++  }
++  if (i + 1 == n || groups[i + 1] != g) {
++    ends[g] = i + 1;
++    if ((keys[i] >> 32) == (keys[0] >> 32) &&
++        (i + 1 == n || (keys[i + 1] >> 32) != (keys[0] >> 32))) *level = g + 1;
++  }
++}
+ 
+-void run_skyalign(int full_dimensions, int datasize, std::vector<int> *dimension_set,
+-		std::vector<unsigned int> *result, std::vector<unsigned int> *extended_sky, std::vector<unsigned int> *working_set, const SDSCGpu &conf);
++// Carry a partial dominance across levels. All-strict deletion supersedes it.
++// Each original ID belongs to exactly one thread in the current round.
++__global__ void classify(const Word *keys, const int *ids, int *status,
++                         unsigned char *result, int n) {
++  int i = blockIdx.x * blockDim.x + threadIdx.x;
++  if (i >= n) return;
++  bool current = (keys[i] >> 32) == (keys[0] >> 32);
++  int id = ids[i];
++  if (status[i] == -2) result[id] = 0;
++  else if (status[i] == -1) result[id] = 2;
++  else if (current && !result[id]) result[id] = 1;
++  status[i] = !current && status[i] != -2;
++}
+ 
++struct Keep {
++  __device__ bool operator()(int flag) const { return flag != 0; }
++};
++
++struct Encode {
++  const unsigned char *result;
++  __device__ int operator()(int id) const { return result[id] == 2 ? ~id : id; }
++};
++
++struct Storage {
++  void *data;
++  explicit Storage(size_t bytes) { Stages::check(cudaMalloc(&data, bytes)); }
++  ~Storage() { cudaFree(data); }
++  Storage(const Storage &) = delete;
++  Storage &operator=(const Storage &) = delete;
++};
++
++template<int D>
++void run(int n, const int *axes, std::vector<unsigned> &skyline, std::vector<unsigned> &extended,
++         SDSCGpu &conf, Stages &stages) {
++  constexpr int threads = 128;
++  auto blocks = [](int count) { return (count + threads - 1) / threads; };
++  int *ids = conf.d_index_org;
++  int *status = conf.d_new_order;
++  float *column = conf.column_stored;
++  const auto pitch = conf.data_pitch;
++  auto *data = conf.d_data;
++#ifndef SKYRAY_TIMING
++  stages.begin();
++#endif
++  Stages::check(cudaMemcpyToSymbol(const_dimensions, axes, D * sizeof(int)));
++#ifndef SKYRAY_TIMING
++  stages.end(stages.time_host_device);
++  stages.bytes_host_device += D * sizeof(int);
++  stages.begin();
++#endif
++  set_original_index<<<blocks(n), threads>>>(ids, n);
++  generate_max_pitch<<<blocks(n), threads>>>(data, ids, column, D, n, pitch);
++  float limit = thrust::reduce(thrust::device, column, column + n,
++                               std::numeric_limits<float>::infinity(), thrust::minimum<float>());
++  max_prune<<<blocks(n), threads>>>(data, ids, D, n, pitch, limit);
++  const int m = thrust::remove(thrust::device, ids, ids + n, -1) - ids;
++#ifndef SKYRAY_TIMING
++  stages.end(stages.time_kernel);
++#endif
++  if (m == 0) return;
++
++  // Reuse a single radix workspace. The three order statistics are read
++  // with the upstream integer offsets, including floor(m/4) + floor(m/2).
++  size_t bytes = 0;
++  float *sorted = reinterpret_cast<float *>(conf.d_index_org_db);
++  Stages::check(cub::DeviceRadixSort::SortKeys(nullptr, bytes, column, sorted, m));
++  Storage scratch(bytes);
++  for (int d = 0; d < D; ++d) {
++#ifndef SKYRAY_TIMING
++    stages.begin();
++#endif
++    copy_dimension_pitch<<<blocks(m), threads>>>(column, ids, data, m, pitch, d);
++#ifndef SKYRAY_TIMING
++    stages.end(stages.time_kernel);
++    stages.begin();
++#endif
++    Stages::check(cub::DeviceRadixSort::SortKeys(scratch.data, bytes, column, sorted, m));
++#ifndef SKYRAY_TIMING
++    stages.end(stages.time_sort);
++    stages.begin();
++#endif
++    record_median_3<<<1, 1>>>(sorted, conf.pivot, m, d, D);
++#ifndef SKYRAY_TIMING
++    stages.end(stages.time_kernel);
++#endif
++  }
++  if constexpr (D == 1) {
++    compute_single_d<<<blocks(m), threads>>>(sorted, ids, data, m, pitch, 0);
++    int count = thrust::remove(thrust::device, ids, ids + m, -1) - ids;
++    skyline.resize(count);
++    stages.copy(skyline.data(), ids, count * sizeof(int), cudaMemcpyDeviceToHost);
++    return;
++  }
++#ifndef SKYRAY_TIMING
++  stages.begin();
++#endif
++  Mask *first = reinterpret_cast<Mask *>(status);
++  Mask *second = conf.second_level;
++  distribute_pitch_two_level_median<<<blocks(m), threads>>>(ids, first, second, D, data, m, pitch, conf.pivot);
++  // Double-buffered keys and values, partition boundaries, level length and ID history.
++  Storage space(size_t(m) * (4 * sizeof(Word) + 2 * sizeof(int)) + sizeof(int) + n);
++  auto *keys = static_cast<Word *>(space.data);
++  auto *values = keys + m;
++  auto *next_keys = values + m;
++  auto *next_values = next_keys + m;
++  auto *starts = reinterpret_cast<int *>(next_values + m);
++  auto *ends = starts + m;
++  auto *level = ends + m;
++  auto *result = reinterpret_cast<unsigned char *>(level + 1);
++  Stages::check(cudaMemsetAsync(result, 0, n));
++  pack<<<blocks(m), threads>>>(first, second, ids, keys, values, m);
++#ifndef SKYRAY_TIMING
++  stages.end(stages.time_kernel);
++  stages.begin();
++#endif
++  thrust::stable_sort_by_key(thrust::device, keys, keys + m, values);
++#ifndef SKYRAY_TIMING
++  stages.end(stages.time_sort);
++  stages.begin();
++#endif
++  int live = m;
++  while (live) {
++    int grid = blocks(live);
++    boundaries<<<grid, threads>>>(keys, values, status, ids, second, live);
++    thrust::inclusive_scan(thrust::device, status, status + live, status);
++    partitions<<<grid, threads>>>(keys, status, conf.second_level_sorted, starts, ends, level, live);
++    Mask *planes = reinterpret_cast<Mask *>(conf.d_index_org_db);
++    if constexpr (D >= 7) {
++      // The buffer has n words. Use the scalar loop if padding would exceed it.
++      if (size_t((live + 31) / 32) * D <= size_t(n)) {
++        transpose_partitions<D><<<grid, threads>>>(conf.second_level_sorted, level, planes);
++      } else {
++        planes = nullptr;
++      }
++    } else {
++      planes = nullptr;
++    }
++    total_pruning_moved_data_templated_pitch_two_level_full_warps<D><<<grid, threads>>>(
++        conf.second_level_sorted, status, ids, second, ends, starts, data, live, pitch, 0, level, planes);
++    classify<<<grid, threads>>>(keys, ids, status, result, live);
++    auto from = thrust::make_zip_iterator(thrust::make_tuple(keys, values));
++    auto to = thrust::make_zip_iterator(thrust::make_tuple(next_keys, next_values));
++    live = thrust::copy_if(thrust::device, from, from + live, status, to, Keep{}) - to;
++    std::swap(keys, next_keys);
++    std::swap(values, next_values);
++  }
++  // The host receives only skyline and extended IDs. Zero is a valid ID.
++  auto begin = thrust::make_counting_iterator(0);
++  int count = thrust::copy_if(thrust::device, begin, begin + n, result, ids, Keep{}) - ids;
++  thrust::transform(thrust::device, ids, ids + count, ids, Encode{result});
++#ifndef SKYRAY_TIMING
++  stages.end(stages.time_kernel);
++#endif
++  std::vector<int> rows(count);
++  stages.copy(rows.data(), ids, count * sizeof(int), cudaMemcpyDeviceToHost);
++  skyline.reserve(count);
++  for (int id : rows) {
++    if (id < 0) extended.push_back(~id);
++    else skyline.push_back(id);
++  }
++}
++} // namespace skyalign_improved
+ 
+-#endif /* SKYALIGN_H_ */
++#endif
+diff --git a/src/utilities/gpu_struct.h b/src/utilities/gpu_struct.h
+--- a/src/utilities/gpu_struct.h
++++ b/src/utilities/gpu_struct.h
+@@ -7,9 +7,15 @@
+ 
+ #ifndef GPU_STRUCT_H_
+ #define GPU_STRUCT_H_
++#include <cstdint>
++#include <type_traits>
+ #include <vector>
+ #include <map>
+ 
++using Mask = std::uint32_t;
++// The first sort reuses int storage through its corresponding unsigned type.
++static_assert(std::is_same_v<Mask, unsigned int> && sizeof(int) == 4);
++
+ typedef struct SDSCGpu {
+ 	int* d_index_org;
+ 	int* h_index_org;
+@@ -21,10 +27,10 @@ typedef struct SDSCGpu {
+ 	int* h_new_order;
+ 	float* pivot;
+ 	float* column_stored;
+-	int* second_level;
+-	int* second_level_sorted;
++	Mask* second_level;
++	Mask* second_level_sorted;
+ 	int* d_sizes;
+-	int* d_binaries;
++	Mask* d_binaries;
+ 	int* d_start_index;
+ 	int device;
+ 	int *octile_masks;
+diff --git a/src/utilities/gpu_utilities.cpp b/src/utilities/gpu_utilities.cpp
+--- a/src/utilities/gpu_utilities.cpp
++++ b/src/utilities/gpu_utilities.cpp
+@@ -12,9 +12,11 @@ cudaError_t alignedMalloc2D(void** ptr, size_t* pitch, size_t width, size_t heig
+ 	cudaDeviceProp prop;
+ 	int currentDevice = 0;
+ 
+-	cudaGetDevice(&currentDevice);
++	cudaError_t status = cudaGetDevice(&currentDevice);
++	if (status != cudaSuccess) return status;
+ 
+-	cudaGetDeviceProperties(&prop,currentDevice);
++	status = cudaGetDeviceProperties(&prop,currentDevice);
++	if (status != cudaSuccess) return status;
+ 	size_t alignment = prop.texturePitchAlignment;
+ 	if((width% alignment) != 0)
+ 		width+= (alignment - (width % alignment));
+diff --git a/src/utilities/kernels.cu b/src/utilities/kernels.cu
+--- a/src/utilities/kernels.cu
++++ b/src/utilities/kernels.cu
+@@ -40,12 +40,12 @@ __global__ void max_prune(float *data, int* index, const int dimensions, const i
+ }
+ 
+ 
+-__global__ void copy_dimension_pitch(float* dimensions_vals, const int* index, float* data, int datasize, int pitch, int this_dimension){
++__global__ void copy_dimension_pitch(float* dimensions_vals, const int* index, float* data, int datasize, size_t pitch, int this_dimension){
+ 	int myIndex = blockIdx.x*blockDim.x+threadIdx.x;
+ 	//we have one thread per point, so we use our index.
+ 	if(myIndex < datasize){
+ 		//write to column store
+-		float* row = ((float*)((char*)data + index[myIndex] * pitch));
++		float* row = ((float*)((char*)data + size_t(index[myIndex]) * pitch));
+ 		dimensions_vals[myIndex] = row[const_dimensions[this_dimension]];
+ 		//index[myIndex] = myIndex;
+ 	}
+@@ -80,12 +80,12 @@ __global__ void record_median_15(float* column_dimension,float* pivot_container,
+ }
+ 
+ 
+-__global__ void compute_single_d(float* dimensions_vals, int* index, float* data, int datasize, int pitch, int this_dimension){
++__global__ void compute_single_d(float* dimensions_vals, int* index, float* data, int datasize, size_t pitch, int this_dimension){
+ 	int myIndex = blockIdx.x*blockDim.x+threadIdx.x;
+ 	//we have one thread per point, so we use our index.
+ 	if(myIndex < datasize){
+ 		//write to column store
+-		float* row = ((float*)((char*)data + index[myIndex] * pitch));
++		float* row = ((float*)((char*)data + size_t(index[myIndex]) * pitch));
+ 		//if my value is strictly larger, then I am pruned
+ 		if(row[const_dimensions[this_dimension]] > dimensions_vals[0]){
+ 			index[myIndex] = -1;
+@@ -96,7 +96,7 @@ __global__ void compute_single_d(float* dimensions_vals, int* index, float* data
+ }
+ 
+ 
+-__global__ void distribute_pitch_two_level_median(int* index,int* median_masks, int* quartile_masks, const int dimensions,const float* data, const int datasize, const size_t pitch,float* pivots){
++__global__ void distribute_pitch_two_level_median(int* index,Mask* median_masks, Mask* quartile_masks, const int dimensions,const float* data, const int datasize, const size_t pitch,float* pivots){
+ 	int myIndex = blockIdx.x*blockDim.x+threadIdx.x;
+ 
+ 	//we have one thread per point, so we use our index.
+@@ -104,8 +104,8 @@ __global__ void distribute_pitch_two_level_median(int* index,int* median_masks,
+ 
+ 		float* row = (float*)((char*)data + index[myIndex] * pitch);
+ 
+-		unsigned short median_mask = 0;
+-		unsigned short quartile_mask = 0;
++		unsigned int median_mask = 0;
++		unsigned int quartile_mask = 0;
+ 
+ 		/* For each dimension, compute 2-level binary with respect to quartiles (q1,q2,q3). */
+ 		for( int i = 0; i < dimensions; ++i){
+@@ -116,15 +116,15 @@ __global__ void distribute_pitch_two_level_median(int* index,int* median_masks,
+ 			const bool worse_q1 = ( pivots[i+dimensions] < my_val );
+ 			const bool worse_q3 = ( pivots[i+(dimensions*2)] < my_val );
+ 
+-			median_mask |= ( worse_q2 << i );
+-			quartile_mask |= ( ( worse_q2 ^ ( worse_q1 & !worse_q3 ) ) << i );
++			median_mask |= ( Mask(worse_q2) << i );
++			quartile_mask |= ( Mask(worse_q2 ^ ( worse_q1 & !worse_q3 )) << i );
+ 		}
+ 		median_masks[myIndex] = median_mask;
+ 		quartile_masks[myIndex] = quartile_mask;
+ 	}
+ }
+ 
+-__global__ void data_reorganize_pitch_two_level_index_db(const int* index, int* index_2, int* index_2_sorted,int* index_org,int* index_org_db,const int datasize){
++__global__ void data_reorganize_pitch_two_level_index_db(const int* index, Mask* index_2, Mask* index_2_sorted,int* index_org,int* index_org_db,const int datasize){
+ 
+ 	int myIndex = (blockIdx.x*blockDim.x)+threadIdx.x;
+ 	if(myIndex < datasize){
+@@ -149,7 +149,7 @@ __global__ void data_reorganize_pitch(float* d_data, const size_t data_pitch,flo
+ }
+ 
+ 
+-__global__ void data_reduction_kernel_pitch_two_level(int* d_new_order,const int datasize, int* second_level_in, int* second_level_out){
++__global__ void data_reduction_kernel_pitch_two_level(int* d_new_order,const int datasize, Mask* second_level_in, Mask* second_level_out){
+ 
+ 
+ 	int myIndex = blockIdx.x*blockDim.x+threadIdx.x;
+diff --git a/src/utilities/kernels.cuh b/src/utilities/kernels.cuh
+--- a/src/utilities/kernels.cuh
++++ b/src/utilities/kernels.cuh
+@@ -7,6 +7,8 @@
+ 
+ #ifndef KERNELS_CUH_
+ #define KERNELS_CUH_
++#include "gpu_struct.h"
++#include <cuda/atomic>
+ #if __CUDA_ARCH__ == 300
+ template<typename T>
+ __device__ T __ldg(const T* val){
+@@ -20,22 +22,66 @@ extern __constant__ unsigned int const_dimensions[];
+ extern __global__ void set_original_index(int* org_index, const int datasize);
+ extern __global__ void generate_max_pitch(float *data, int* d_index, float *u_vals, const int dimensions, const int datasize, const size_t pitch);
+ extern __global__ void max_prune(float *data, int* index, const int dimensions, const int datasize, const size_t pitch, const float max);
+-extern __global__ void copy_dimension_pitch(float* dimensions_vals, const int* index, float* data, int datasize, int pitch, int this_dimension);
++extern __global__ void copy_dimension_pitch(float* dimensions_vals, const int* index, float* data, int datasize, size_t pitch, int this_dimension);
+ extern __global__ void record_median_3(float* column_dimension,float* pivot_container,const int datasize,const int this_dimension, const int dimensions);
+ extern __global__ void record_median_15(float* column_dimension,float* pivot_container,const int n,const int this_dimension, const int d);
+-extern __global__ void compute_single_d(float* dimensions_vals, int* index, float* data, int datasize, int pitch, int this_dimension);
+-extern __global__ void distribute_pitch_two_level_median(int* index,int* median_masks, int* quartile_masks, const int dimensions,const float* data, const int datasize, const size_t pitch,float* pivots);
+-extern __global__ void data_reorganize_pitch_two_level_index_db(const int* index, int* index_2, int* index_2_sorted,int* index_org,int* index_org_db,const int datasize);
++extern __global__ void compute_single_d(float* dimensions_vals, int* index, float* data, int datasize, size_t pitch, int this_dimension);
++extern __global__ void distribute_pitch_two_level_median(int* index,Mask* median_masks, Mask* quartile_masks, const int dimensions,const float* data, const int datasize, const size_t pitch,float* pivots);
++extern __global__ void data_reorganize_pitch_two_level_index_db(const int* index, Mask* index_2, Mask* index_2_sorted,int* index_org,int* index_org_db,const int datasize);
+ extern __global__ void data_reorganize_pitch(float* d_data, const size_t data_pitch,float* d_data_sorted, const size_t sorted_data_pitch, const int* index, const int datasize, const int dimensions);
+-extern __global__ void data_reduction_kernel_pitch_two_level(int* d_new_order,const int datasize, int* second_level_in, int* second_level_out);
++extern __global__ void data_reduction_kernel_pitch_two_level(int* d_new_order,const int datasize, Mask* second_level_in, Mask* second_level_out);
+ extern __global__ void distribute_pitch_four_level_median_full_space(int* index,int* median_masks, int* quartile_masks,
+ 		int *octile_masks, int *hectile_masks, const int dimensions,const float* data, const int datasize, const size_t pitch,float* pivots);
+ 
+ 
+ 
++// Transpose 32 partition masks into one word per dimension. For a point
++// with primary mask M, remove exactly the partitions with a bit outside M.
++// The remaining partitions are visited in their original ascending order.
++template<int D>
++__global__ void transpose_partitions(const Mask *bins, const int *level, Mask *planes) {
++  int i = blockIdx.x * blockDim.x + threadIdx.x;
++  int lane = threadIdx.x % 32;
++  if (i - lane >= *level) return;
++  Mask value = i < *level ? bins[i] : 0;
++  for (int d = 0; d < D; ++d) {
++    Mask word = __ballot_sync(UINT32_MAX, value & (Mask(1) << d));
++    if (lane == d) planes[(i / 32) * D + d] = word;
++  }
++}
++
++template<int D>
++class Partitions {
++public:
++  __device__ Partitions(const Mask *planes, int count, Mask excluded)
++      : planes_(planes), count_(count), excluded_(excluded), offset_(planes && count >= 64 ? -32 : -1) {}
++
++  __device__ int next() {
++    if (!planes_ || count_ < 64) return ++offset_;
++    while (!remaining_) {
++      offset_ += 32;
++      if (offset_ >= count_) return count_;
++      remaining_ = UINT32_MAX;
++      for (Mask bits = excluded_; bits && remaining_; bits &= bits - 1) {
++        remaining_ &= ~planes_[(offset_ / 32) * D + __ffs(bits) - 1];
++      }
++    }
++    int index = offset_ + __ffs(remaining_) - 1;
++    remaining_ &= remaining_ - 1;
++    return index;
++  }
++
++private:
++  const Mask *planes_;
++  int count_;
++  Mask excluded_;
++  int offset_;
++  Mask remaining_ = 0;
++};
++
+ template <int dimensions>
+-__global__ void total_pruning_moved_data_templated_pitch_two_level_full_warps(const int* bin_vals, int* index, int* index_org,const int* index2,
+-		const int* sizes, const int* start_index,float* data, const int datasize, const size_t pitch,const int max_level){
++__global__ void total_pruning_moved_data_templated_pitch_two_level_full_warps(const Mask* bin_vals, int* index, const int* index_org,const Mask* index2,
++		const int* sizes, const int* start_index,float* data, const int datasize, const size_t pitch,const int max_level, const int *level = nullptr, const Mask *planes = nullptr){
+ 
+ 
+ 	//int warpID = (blockIdx.x*(blockDim.x/32))+(threadIdx.x/32);
+@@ -82,6 +128,18 @@ __global__ void total_pruning_moved_data_templated_pitch_two_level_full_warps(co
+ 		float our_point17;
+ 		float our_point18;
+ 		float our_point19;
++		float our_point20;
++		float our_point21;
++		float our_point22;
++		float our_point23;
++		float our_point24;
++		float our_point25;
++		float our_point26;
++		float our_point27;
++		float our_point28;
++		float our_point29;
++		float our_point30;
++		float our_point31;
+ 
+ 		//unsigned int data_offset = threadid*dims;
+ 
+@@ -143,9 +201,49 @@ __global__ void total_pruning_moved_data_templated_pitch_two_level_full_warps(co
+ 		if(dimensions >= 20){
+ 			our_point19 = row[const_dimensions[19]];
+ 		}
++		if(dimensions >= 21){
++			our_point20 = row[const_dimensions[20]];
++		}
++		if(dimensions >= 22){
++			our_point21 = row[const_dimensions[21]];
++		}
++		if(dimensions >= 23){
++			our_point22 = row[const_dimensions[22]];
++		}
++		if(dimensions >= 24){
++			our_point23 = row[const_dimensions[23]];
++		}
++		if(dimensions >= 25){
++			our_point24 = row[const_dimensions[24]];
++		}
++		if(dimensions >= 26){
++			our_point25 = row[const_dimensions[25]];
++		}
++		if(dimensions >= 27){
++			our_point26 = row[const_dimensions[26]];
++		}
++		if(dimensions >= 28){
++			our_point27 = row[const_dimensions[27]];
++		}
++		if(dimensions >= 29){
++			our_point28 = row[const_dimensions[28]];
++		}
++		if(dimensions >= 30){
++			our_point29 = row[const_dimensions[29]];
++		}
++		if(dimensions >= 31){
++			our_point30 = row[const_dimensions[30]];
++		}
++		if(dimensions >= 32){
++			our_point31 = row[const_dimensions[31]];
++		}
+ 
+-		int the_subset = index[point_id];
+-		index[point_id] = point_id;
++		// A row owns its slot. Peers skip an all-strict deletion immediately.
++		// No payload is published with the marker. IDs and coordinates are immutable.
++		using Status = cuda::atomic_ref<int, cuda::thread_scope_device>;
++		Status status(index[point_id]);
++		int the_subset = status.load(cuda::memory_order_relaxed);
++		status.store(point_id, cuda::memory_order_relaxed);
+ 		/*int the_subset = 0;//index[threadid];
+ 
+ 		while(threadid < start_index[the_subset]){
+@@ -153,34 +251,38 @@ __global__ void total_pruning_moved_data_templated_pitch_two_level_full_warps(co
+ 		}*/
+ 
+ 		int first_index = start_index[the_subset];
+-		const int my_bin = bin_vals[the_subset];
+-		const int my_second_bin = __ldg(&index2[point_id]);
+-		const int first_bin = __ldg(&bin_vals[0]);
+-		const int inverse_bin = ((1 << dimensions)-1);
++		const Mask my_bin = bin_vals[the_subset];
++		const Mask my_second_bin = __ldg(&index2[point_id]);
++		const Mask first_bin = __ldg(&bin_vals[0]);
++		static_assert(dimensions >= 1 && dimensions <= 32);
++		constexpr Mask inverse_bin = UINT32_MAX >> (32 - dimensions);
+ 		//const int not_me_second = my_second_bin ^ inverse_bin;
+-		const int not_me_first = my_bin ^ inverse_bin;
++		const Mask not_me_first = my_bin ^ inverse_bin;
+ 		const bool pop_equal = __popc(my_bin) == __popc(first_bin);
+ 
+ 		if(!pop_equal){
+ 			//if(true) {
+-			for(int i = 0; i < max_level; i++){
++			const int count = level ? *level : max_level;
++			Partitions<dimensions> partitions(planes, count, not_me_first);
++			for(int i = partitions.next(); i < count; i = partitions.next()){
+ 				//partial dominance.
+-				const int other_val = __ldg(&bin_vals[i]);
++				const Mask other_val = __ldg(&bin_vals[i]);
+ 
+-				const int l1_test = (my_bin & other_val);
++				const Mask l1_test = (my_bin & other_val);
+ 
+ 				if(l1_test == other_val){
+ 					//if(true) {
+ 					//values we agree on
+ 					//const int inv_xorl1 = xorl1 ^ inverse_bin;
+-					const int x = other_val | not_me_first;
++					const Mask x = other_val | not_me_first;
+ 					//iterate the other index
+ 					int bin_start = __ldg(&start_index[i]);
+-					int other_size = bin_start+__ldg(&sizes[i]);
++					int other_size = (level ? 0 : bin_start) + __ldg(&sizes[i]);
+ 					for(int j = bin_start; j < other_size; j++){
+ 						const bool unskippable = ((x & __ldg(&index2[j])) | my_second_bin) == my_second_bin;
+-						const int other_index =  index_org[j];
+-						if(unskippable && other_index != -1) {
++						const int other_index = index_org[j];
++						if (!unskippable || Status(index[j]).load(cuda::memory_order_relaxed) == -2) continue;
++						{
+ 							//if(true) {
+ 							//data_offset = dims*j;
+ 							row = (float*)((char*)data + other_index * pitch);
+@@ -266,13 +368,60 @@ __global__ void total_pruning_moved_data_templated_pitch_two_level_full_warps(co
+ 								me_better2 |= ((our_point19 < row[const_dimensions[19]]));
+ 								eq2 |= ((our_point19 == row[const_dimensions[19]]));
+ 							}
+-							//index marks that we are dominated
+-							if(!(me_better1 || me_better2)){
+-								index[point_id] = -1;
++							if(dimensions >= 21){
++								me_better1 |= ((our_point20 < row[const_dimensions[20]]));
++								eq1 |= ((our_point20 == row[const_dimensions[20]]));
++							}
++							if(dimensions >= 22){
++								me_better2 |= ((our_point21 < row[const_dimensions[21]]));
++								eq2 |= ((our_point21 == row[const_dimensions[21]]));
++							}
++							if(dimensions >= 23){
++								me_better1 |= ((our_point22 < row[const_dimensions[22]]));
++								eq1 |= ((our_point22 == row[const_dimensions[22]]));
++							}
++							if(dimensions >= 24){
++								me_better2 |= ((our_point23 < row[const_dimensions[23]]));
++								eq2 |= ((our_point23 == row[const_dimensions[23]]));
++							}
++							if(dimensions >= 25){
++								me_better1 |= ((our_point24 < row[const_dimensions[24]]));
++								eq1 |= ((our_point24 == row[const_dimensions[24]]));
++							}
++							if(dimensions >= 26){
++								me_better2 |= ((our_point25 < row[const_dimensions[25]]));
++								eq2 |= ((our_point25 == row[const_dimensions[25]]));
++							}
++							if(dimensions >= 27){
++								me_better1 |= ((our_point26 < row[const_dimensions[26]]));
++								eq1 |= ((our_point26 == row[const_dimensions[26]]));
+ 							}
+-							if(!(me_better1 || me_better2) && !(eq1 || eq2)){
+-								index_org[point_id] = -1;
+-								return;
++							if(dimensions >= 28){
++								me_better2 |= ((our_point27 < row[const_dimensions[27]]));
++								eq2 |= ((our_point27 == row[const_dimensions[27]]));
++							}
++							if(dimensions >= 29){
++								me_better1 |= ((our_point28 < row[const_dimensions[28]]));
++								eq1 |= ((our_point28 == row[const_dimensions[28]]));
++							}
++							if(dimensions >= 30){
++								me_better2 |= ((our_point29 < row[const_dimensions[29]]));
++								eq2 |= ((our_point29 == row[const_dimensions[29]]));
++							}
++							if(dimensions >= 31){
++								me_better1 |= ((our_point30 < row[const_dimensions[30]]));
++								eq1 |= ((our_point30 == row[const_dimensions[30]]));
++							}
++							if(dimensions >= 32){
++								me_better2 |= ((our_point31 < row[const_dimensions[31]]));
++								eq2 |= ((our_point31 == row[const_dimensions[31]]));
++							}
++							if(!(me_better1 || me_better2)){
++								if(!(eq1 || eq2)){
++									status.store(-2, cuda::memory_order_relaxed);
++									return;
++								}
++								status.store(-1, cuda::memory_order_relaxed);
+ 							}
+ 						}
+ 					}
+@@ -281,11 +430,12 @@ __global__ void total_pruning_moved_data_templated_pitch_two_level_full_warps(co
+ 		}
+ 		if(pop_equal) {
+ 			/* Just me and my partition. */
+-			int my_end = __ldg(&sizes[the_subset])+first_index;
++			int my_end = __ldg(&sizes[the_subset]) + (level ? 0 : first_index);
+ 			for(int i = first_index; i < my_end; i++){
+ 				const bool unskippable = ( my_second_bin | __ldg(&index2[i])) == my_second_bin;
+-				const int other_index =  index_org[i];
+-				if(unskippable && other_index != -1){
++				const int other_index = index_org[i];
++				if (!unskippable || Status(index[i]).load(cuda::memory_order_relaxed) == -2) continue;
++				{
+ 					//if(true) {
+ 					//we agree on all first level
+ 					//data_offset = dims*i;
+@@ -394,14 +544,72 @@ __global__ void total_pruning_moved_data_templated_pitch_two_level_full_warps(co
+ 						me_better2 |= ((our_point19 < row[const_dimensions[19]]));
+ 						eq2 |= ((our_point19 == row[const_dimensions[19]]));
+ 					}
+-					//index marks that we are dominated
+-					if((them_better1 || them_better2) && !(me_better1 || me_better2)){
+-						index[point_id] = -1;
++					if(dimensions >= 21){
++						them_better1 |= ((our_point20 > row[const_dimensions[20]]));
++						me_better1 |= ((our_point20 < row[const_dimensions[20]]));
++						eq1 |= ((our_point20 == row[const_dimensions[20]]));
+ 					}
+-
+-					if((them_better1 || them_better2) && !(me_better1 || me_better2) && !(eq1 || eq2)){
+-						index_org[point_id] = -1;
+-						return;
++					if(dimensions >= 22){
++						them_better2 |= ((our_point21 > row[const_dimensions[21]]));
++						me_better2 |= ((our_point21 < row[const_dimensions[21]]));
++						eq2 |= ((our_point21 == row[const_dimensions[21]]));
++					}
++					if(dimensions >= 23){
++						them_better1 |= ((our_point22 > row[const_dimensions[22]]));
++						me_better1 |= ((our_point22 < row[const_dimensions[22]]));
++						eq1 |= ((our_point22 == row[const_dimensions[22]]));
++					}
++					if(dimensions >= 24){
++						them_better2 |= ((our_point23 > row[const_dimensions[23]]));
++						me_better2 |= ((our_point23 < row[const_dimensions[23]]));
++						eq2 |= ((our_point23 == row[const_dimensions[23]]));
++					}
++					if(dimensions >= 25){
++						them_better1 |= ((our_point24 > row[const_dimensions[24]]));
++						me_better1 |= ((our_point24 < row[const_dimensions[24]]));
++						eq1 |= ((our_point24 == row[const_dimensions[24]]));
++					}
++					if(dimensions >= 26){
++						them_better2 |= ((our_point25 > row[const_dimensions[25]]));
++						me_better2 |= ((our_point25 < row[const_dimensions[25]]));
++						eq2 |= ((our_point25 == row[const_dimensions[25]]));
++					}
++					if(dimensions >= 27){
++						them_better1 |= ((our_point26 > row[const_dimensions[26]]));
++						me_better1 |= ((our_point26 < row[const_dimensions[26]]));
++						eq1 |= ((our_point26 == row[const_dimensions[26]]));
++					}
++					if(dimensions >= 28){
++						them_better2 |= ((our_point27 > row[const_dimensions[27]]));
++						me_better2 |= ((our_point27 < row[const_dimensions[27]]));
++						eq2 |= ((our_point27 == row[const_dimensions[27]]));
++					}
++					if(dimensions >= 29){
++						them_better1 |= ((our_point28 > row[const_dimensions[28]]));
++						me_better1 |= ((our_point28 < row[const_dimensions[28]]));
++						eq1 |= ((our_point28 == row[const_dimensions[28]]));
++					}
++					if(dimensions >= 30){
++						them_better2 |= ((our_point29 > row[const_dimensions[29]]));
++						me_better2 |= ((our_point29 < row[const_dimensions[29]]));
++						eq2 |= ((our_point29 == row[const_dimensions[29]]));
++					}
++					if(dimensions >= 31){
++						them_better1 |= ((our_point30 > row[const_dimensions[30]]));
++						me_better1 |= ((our_point30 < row[const_dimensions[30]]));
++						eq1 |= ((our_point30 == row[const_dimensions[30]]));
++					}
++					if(dimensions >= 32){
++						them_better2 |= ((our_point31 > row[const_dimensions[31]]));
++						me_better2 |= ((our_point31 < row[const_dimensions[31]]));
++						eq2 |= ((our_point31 == row[const_dimensions[31]]));
++					}
++					if((them_better1 || them_better2) && !(me_better1 || me_better2)){
++						if(!(eq1 || eq2)){
++							status.store(-2, cuda::memory_order_relaxed);
++							return;
++						}
++						status.store(-1, cuda::memory_order_relaxed);
+ 					}
+ 				}
+ 			}

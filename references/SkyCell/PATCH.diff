@@ -1,0 +1,536 @@
+diff --git a/Cell.cuh b/Cell.cuh
+--- a/Cell.cuh
++++ b/Cell.cuh
+@@ -4,14 +4,16 @@
+ #include <cuda_runtime.h>
+ #include <vector>
+ #include "KeyCell.h"
+-#include "DataSet3.h"
++#include <iterator>
++#include <initializer_list>
++#include <algorithm>
+ #include <stdio.h>
+ #include <cmath>
+ #include <ctime>
+ #include <device_launch_parameters.h>
+ 
+ #include <iostream>
+-#include <thrust/device_vector.h>
++#include <thrust/equal.h>
+ 
+ template <int D>
+ class Cell
+@@ -27,6 +29,7 @@ public:
+ 
+ 	__host__ __device__
+ 	int& operator[](int i) { return indices[i]; }
++	__host__ __device__ int operator[](int i) const { return indices[i]; }
+ 
+ 	friend std::ostream& operator<<(std::ostream& os, const Cell& p)
+ 	{
+diff --git a/DataPoint.h b/DataPoint.h
+--- a/DataPoint.h
++++ b/DataPoint.h
+@@ -1,5 +1,15 @@
+-﻿#pragma once
++#pragma once
+ #include <ostream>
++#include <algorithm>
++#include <initializer_list>
++#include <iterator>
++#include <cstdint>
++
++#ifdef SKYCELL_NATIVE
++using Coordinate = short;
++#else
++using Coordinate = float;
++#endif
+ 
+ class DataPoint
+ {
+@@ -19,10 +29,13 @@ template <int D>
+ class DataPointD
+ {
+ public:
+-	short indices[D];
++	Coordinate indices[D]{};
++	unsigned char leaf[D]{};
++	std::uint32_t id = 0;
++	DataPointD() = default;
+ 
+-	short& operator[](int i) { return indices[i]; }
+-	short operator[](int i) const { return indices[i]; }
++	Coordinate& operator[](int i) { return indices[i]; }
++	Coordinate operator[](int i) const { return indices[i]; }
+ 
+ 	DataPointD(std::initializer_list<short> il);
+ 
+diff --git a/DataSet3.cpp b/DataSet3.cpp
+--- a/DataSet3.cpp
++++ b/DataSet3.cpp
+@@ -1,9 +1,11 @@
+ #include "DataSet3.h"
+-#include "shrink_parallel.cuh"
++#include "ParallelShrink.cuh"
++#include <limits>
++#include <tuple>
+ 
+ using namespace std;
+ 
+-DataSet3::DataSet3(int num, int layer): kDataPointNum(num), data_points(new vector<DataPoint3>()), layer(layer),
++DataSet3::DataSet3(int num, int layer, Storage): kDataPointNum(num), data_points(new vector<DataPoint3>()), layer(layer),
+                              pt1(new bool[2][2][2]()),
+                              pt2(new bool[4][4][4]()),
+                              pt3(new bool[8][8][8]()),
+@@ -13,8 +15,80 @@ DataSet3::DataSet3(int num, int layer): kDataPointNum(num), data_points(new vect
+                              pt7(new bool[128][128][128]()),
+                              pp(new int[128][128][128][2]())
+ {
++	if (layer < 1 || layer > kMaxLayer) throw std::invalid_argument("Layer outside [1,7]");
++}
++
++DataSet3::DataSet3(int num, int layer) : DataSet3(num, layer, Storage{}) {
+ 	init_data_points();
+ 	prepare_cells();
++}
++
++DataSet3::DataSet3(const std::vector<std::array<float,3>>& rows, int layer)
++    : DataSet3(static_cast<int>(rows.size()), layer, Storage{}) {
++  prepare_([&](size_t i) { return rows[i].data(); });
++}
++
++DataSet3::DataSet3(const float *rows, int size, int layer)
++    : DataSet3(size, layer, Storage{}) {
++  prepare_([&](size_t i) { return rows + 3 * i; });
++}
++
++template<class Row>
++void DataSet3::prepare_(Row at) {
++#ifndef SKYRAY_TIMING
++  auto start = skycell_bench::Clock::now();
++#endif
++#ifndef SKYCELL_NATIVE
++  // Extend the unit domain only on axes whose canonical values require it.
++  std::array<float,3> lo{0,0,0}, hi{1,1,1};
++  for (int i = 0; i < kDataPointNum; ++i) {
++    const auto *row = at(i);
++    for (int d = 0; d < 3; ++d) {
++      if (!std::isfinite(row[d])) throw std::invalid_argument("Non-finite coordinate");
++      lo[d] = std::min(lo[d], row[d]);
++      hi[d] = std::max(hi[d], row[d]);
++    }
++  }
++  // Only an axis spanning more than FLT_MAX needs wider differences.
++  std::array<float,3> scale;
++  for (int d = 0; d < 3; ++d) {
++    const double span = double(hi[d]) - lo[d];
++    scale[d] = span > std::numeric_limits<float>::max() ? 0.0f : 128.0f / float(span);
++  }
++#endif
++  data_points->reserve(size_t(kDataPointNum));
++  for (size_t id = 0; id < size_t(kDataPointNum); ++id) {
++    DataPoint3 p;
++    p.id = static_cast<std::uint32_t>(id);
++    for (int d = 0; d < 3; ++d) {
++      const auto v = at(id)[d];
++#ifdef SKYCELL_NATIVE
++      if (!(v >= 0 && v < kWidth && v == std::trunc(v))) throw std::invalid_argument("Expected original 15-bit integer domain");
++      p[d] = static_cast<short>(v);
++      p.leaf[d] = p[d] / (kWidth >> kMaxLayer);
++#else
++      p[d] = v;
++      const float position = scale[d] ? (v - lo[d]) * scale[d]
++                                      : float(128.0 * (double(v) - lo[d]) / (double(hi[d]) - lo[d]));
++      p.leaf[d] = static_cast<unsigned char>(std::min(127, static_cast<int>(position)));
++#endif
++    }
++    data_points->push_back(p);
++  }
++#ifndef SKYRAY_TIMING
++  skycell_bench::stages.time_adapt = skycell_bench::elapsed(start);
++  start = skycell_bench::Clock::now();
++#endif
++  sort_data_points(layer);
++  sort_data_points(layer);
++#ifndef SKYRAY_TIMING
++  skycell_bench::stages.time_sort = skycell_bench::elapsed(start);
++  start = skycell_bench::Clock::now();
++#endif
++  prepare_cells();
++#ifndef SKYRAY_TIMING
++  skycell_bench::stages.time_grid = skycell_bench::elapsed(start);
++#endif
+ 
+ }
+ 
+@@ -43,7 +117,14 @@ std::vector<DataPoint3> DataSet3::skyline_parallel()
+ {
+ 	vector<DataPoint3> skyline;
+ 	ParallelShrinker ps;
++#ifndef SKYRAY_TIMING
++	auto started = skycell_bench::Clock::now();
++#endif
+ 	auto cells = ps.shrink_parallel3(*this);
++#ifndef SKYRAY_TIMING
++	skycell_bench::stages.time_shrink = skycell_bench::elapsed(started);
++	skycell_bench::stages.candidate_cells = cells.size();
++#endif
+ 
+ 	refine_cell(cells, skyline, pp);
+ 
+@@ -92,6 +173,11 @@ void DataSet3::init_data_points()
+ 	data_points->emplace_back(DataPoint3{0, 32767, 0});
+ 	data_points->emplace_back(DataPoint3{32767, 0, 0});
+ 
++	for (size_t i = 0; i < data_points->size(); ++i) {
++		auto &p = (*data_points)[i];
++		p.id = i;
++		for (int d = 0; d < 3; ++d) p.leaf[d] = static_cast<unsigned char>(p[d] / (kWidth >> kMaxLayer));
++	}
+ 	sort_data_points(layer);
+ 
+ 	fill_n(pt1[0][0], 1 << 3, 0);
+@@ -108,15 +194,18 @@ void DataSet3::init_data_points()
+ 
+ void DataSet3::prepare_cells()
+ {
+-	const auto width = kWidth >> kMaxLayer;
++	// Keep the grid address separate from the float used for refinement.
+ 
+ 	// layer 6 and points 6
+ 	int i = 0;
+ 	for (auto& p : *data_points)
+ 	{
+-		int x = p[0] / width;
+-		int y = p[1] / width;
+-		int z = p[2] / width;
++		int x = p.leaf[0];
++		int y = p.leaf[1];
++		int z = p.leaf[2];
++		#ifndef SKYRAY_TIMING
++		if (!pt7[x][y][z]) ++skycell_bench::stages.occupied;
++#endif
+ 		pt7[x][y][z] = true;
+ 		if (pp[x][y][z][0] == 0)
+ 		{
+@@ -137,17 +226,17 @@ void DataSet3::prepare_cells()
+ 
+ void DataSet3::sort_data_points(const int layer)
+ {
+-	const auto width = kWidth >> layer;
++	const int shift = kMaxLayer - layer;
+ 
+ 	sort(data_points->begin(), data_points->end(), [=](const DataPoint3& p1, const DataPoint3& p2)-> bool
+ 	{
+-		const auto p1_0 = p1[0] / width;
+-		const auto p1_1 = p1[1] / width;
+-		const auto p1_2 = p1[2] / width;
++		const auto p1_0 = p1.leaf[0] >> shift;
++		const auto p1_1 = p1.leaf[1] >> shift;
++		const auto p1_2 = p1.leaf[2] >> shift;
+ 
+-		const auto p2_0 = p2[0] / width;
+-		const auto p2_1 = p2[1] / width;
+-		const auto p2_2 = p2[2] / width;
++		const auto p2_0 = p2.leaf[0] >> shift;
++		const auto p2_1 = p2.leaf[1] >> shift;
++		const auto p2_2 = p2.leaf[2] >> shift;
+ 
+ 		// return p1_0 < p2_0 ||
+ 		// 	(p1_0 == p2_0 && p1_1 < p2_1) ||
+@@ -171,3 +260,8 @@ void DataSet3::sort_data_points(const int layer)
+ 		return true;
+ 	});
+ }
++
++std::size_t skycell_bench::profile_cells(DataSet3 &index) {
++  ParallelShrinker shrinker;
++  return shrinker.shrink_parallel3(index).size();
++}
+diff --git a/DataSet3.h b/DataSet3.h
+--- a/DataSet3.h
++++ b/DataSet3.h
+@@ -1,5 +1,9 @@
+ #pragma once
+ #include <map>
++#include <array>
++#include <cmath>
++#include <memory>
++#include "metrics.h"
+ #include <vector>
+ 
+ 
+@@ -20,6 +24,8 @@ public:
+ 	int layer;
+ 
+ 	DataSet3(int num = 5, int layer = 7);
++	DataSet3(const std::vector<std::array<float,3>>& rows, int layer);
++    DataSet3(const float *rows, int size, int layer);
+ 	void skyline_points(std::vector<DataPoint3>& points, std::vector<DataPoint3>& result) const;
+ 	std::vector<DataPoint3> skyline_serial();
+ 	std::vector<DataPoint3> skyline_parallel();
+@@ -35,6 +41,9 @@ public:
+ 	std::shared_ptr<int[128][128][128][2]> pp;
+ 
+ private:
++	struct Storage {};
++	DataSet3(int num, int layer, Storage);
++    template<class Row> void prepare_(Row row);
+ 	void init_data_points();
+ 	void prepare_cells();
+ 	void sort_data_points(int layer);
+@@ -155,6 +164,9 @@ template <class T>
+ void DataSet3::refine_cell(std::vector<Cell<3>>& kc, std::vector<DataPointD<3>>& skyline, T& t)
+ {
+ 	Iterator<2> iter{0, 0};
++#ifndef SKYRAY_TIMING
++	auto started = skycell_bench::Clock::now();
++#endif
+ 	std::vector<DataPoint3> points;
+ 	for (auto& cell : kc)
+ 	{
+@@ -171,10 +183,19 @@ void DataSet3::refine_cell(std::vector<Cell<3>>& kc, std::vector<DataPointD<3>>&
+ 				}
+ 	}
+ 
++#ifndef SKYRAY_TIMING
++	skycell_bench::stages.time_gather_candidate = skycell_bench::elapsed(started);
++	skycell_bench::stages.candidates = points.size();
++	skycell_bench::checkpoint("refinement");
++	started = skycell_bench::Clock::now();
+ 	Timer::N1 = points.size();
+ 	Timer::start2();
++#endif
+ 	skyline_points(points, skyline);
++#ifndef SKYRAY_TIMING
+ 	Timer::stop2();
++	skycell_bench::stages.time_refine = skycell_bench::elapsed(started);
++#endif
+ }
+ 
+ 
+@@ -204,3 +225,5 @@ void DataSet3::refine(std::vector<KeyCell<3>>& kc, std::vector<DataPointD<3>>& s
+ 	}
+ 	skyline_points(points, skyline);
+ }
++
++namespace skycell_bench { std::size_t profile_cells(DataSet3 &index); }
+diff --git a/KeyCell.h b/KeyCell.h
+--- a/KeyCell.h
++++ b/KeyCell.h
+@@ -1,6 +1,8 @@
+-﻿#pragma once
++#pragma once
+ #include <algorithm>
+ #include <cstdarg>
++#include <cstring>
++#include <cassert>
+ #include <iterator>
+ #include <ostream>
+ 
+@@ -58,7 +60,9 @@ KeyCell<D>::KeyCell(std::initializer_list<unsigned short int> il)
+ template <int D>
+ Iterator<D - 1> KeyCell<D>::get_I() const
+ {
+-	return Iterator<D - 1>{(std::initializer_list<unsigned short>(std::begin(indices), std::end(indices) - 1))};
++	Iterator<D - 1> result{};
++	std::copy_n(indices, D - 1, result.indices);
++	return result;
+ }
+ 
+ template <int D>
+@@ -89,7 +93,7 @@ public:
+ };
+ 
+ template <int E>
+-Iterator<E>::Iterator(std::initializer_list<unsigned short int> il) : KeyCell(il)
++Iterator<E>::Iterator(std::initializer_list<unsigned short int> il) : KeyCell<E>(il)
+ {
+ }
+ 
+@@ -99,7 +103,7 @@ void Iterator<E>::advance(int max)
+ 	int d = E - 1;
+ 	while (KeyCell<E>::indices[d] == max - 1)
+ 	{
+-		_ASSERT(d >= 0);
++		assert(d >= 0);
+ 		KeyCell<E>::indices[d--] = 0;
+ 	}
+ 	++KeyCell<E>::indices[d];
+diff --git a/ParallelShrink.cu b/ParallelShrink.cu
+--- a/ParallelShrink.cu
++++ b/ParallelShrink.cu
+@@ -42,7 +42,9 @@ std::vector<Cell<3>> ParallelShrinker::shrink_parallel3(DataSet3& data_set3)
+ 	std::vector<Cell<3>> cells_l0{ {0, 0, 0, false} };
+ 
+ 	std::vector<Cell<3>> cells_l1, cells_l2, cells_l3, cells_l4, cells_l5, cells_l6, cells_l7;
++#ifndef SKYRAY_TIMING
+ 	Timer::start1();
++#endif
+ 	if (data_set3.layer >= 1)
+ 		cells_l1 = process(expand_cells3(cells_l0, data_set3.pt1));
+ 	if (data_set3.layer >= 2)
+@@ -58,7 +60,9 @@ std::vector<Cell<3>> ParallelShrinker::shrink_parallel3(DataSet3& data_set3)
+ 	if (data_set3.layer >= 7)
+ 		cells_l7 = process(expand_cells3(cells_l6, data_set3.pt7));
+ 
++#ifndef SKYRAY_TIMING
+ 	Timer::stop1();
++#endif
+ 	switch (data_set3.layer)
+ 	{
+ 	case 1: return cells_l1;
+diff --git a/ParallelShrink.cuh b/ParallelShrink.cuh
+--- a/ParallelShrink.cuh
++++ b/ParallelShrink.cuh
+@@ -12,6 +12,10 @@
+ #include <iostream>
+ #include <thrust/device_vector.h>
+ #include <thrust/sort.h>
++#include <thrust/transform.h>
++#include <thrust/scan.h>
++#include <thrust/copy.h>
++#include "metrics.h"
+ 
+ #include "Cell.cuh"
+ #include "Utils.cuh"
+@@ -51,6 +55,9 @@ std::vector<Cell<D>> ParallelShrinker::expand_cells2(std::vector<Cell<D>> cells,
+ template <class T, int D>
+ std::vector<Cell<D>> ParallelShrinker::expand_cells3(std::vector<Cell<D>> cells, T& t)
+ {
++#ifndef SKYRAY_TIMING
++	auto started = skycell_bench::Clock::now();
++#endif
+ 	std::vector<Cell<D>> result;
+ 	for (auto & cell : cells)
+ 	{
+@@ -64,16 +71,31 @@ std::vector<Cell<D>> ParallelShrinker::expand_cells3(std::vector<Cell<D>> cells,
+ 		result.emplace_back(Cell<3>{2 * cell[0]+1, 2 * cell[1]+1, 2 * cell[2]+1, t[1 * cell[0]+1][2 * cell[1]+1][2 * cell[2]+1] });
+ 	}
+ 
++#ifndef SKYRAY_TIMING
++	skycell_bench::stages.time_expand += skycell_bench::elapsed(started);
++#endif
+ 	return result;
+ }
+ 
+ template <int D>
+ std::vector<Cell<D>> ParallelShrinker::process(std::vector<Cell<D>> cells) const
+ {
++#ifndef SKYRAY_TIMING
++	auto &m = skycell_bench::stages;
++	auto level = m.levels++;
++	m.expanded[level] = cells.size();
++	m.level_cells += cells.size();
++	m.bytes_host_device += cells.size() * sizeof(Cell<D>);
++	skycell_bench::start_event();
++#endif
+ 	thrust::device_vector<Cell<D>> d_cells(cells);
++#ifndef SKYRAY_TIMING
++	m.time_host_device += skycell_bench::time_event();
++	skycell_bench::start_event();
++#endif
+ 	thrust::device_vector<CellNode<D>> d_nodes(d_cells.size());
+ 	thrust::device_vector<CellNode<D>> d_result_nodes(d_cells.size());
+-	thrust::transform(d_cells.begin(), d_cells.end(), d_nodes.begin(), [] __host__ __device__ (Cell<D>& cell)
++	thrust::transform(d_cells.begin(), d_cells.end(), d_nodes.begin(), [] __host__ __device__ (const Cell<D>& cell)
+ 	{
+ 		return CellNode<D>(cell);
+ 	});
+@@ -105,8 +127,24 @@ std::vector<Cell<D>> ParallelShrinker::process(std::vector<Cell<D>> cells) const
+ 	                  {
+ 		                  return p.original;
+ 	                  });
+-	if (i > 0)
++#ifndef SKYRAY_TIMING
++	m.time_region_gpu += skycell_bench::time_event();
++	m.kept[level] = i;
++	m.bytes_vector_peak = std::max(m.bytes_vector_peak, cells.size() * (sizeof(Cell<D>) + 2 * sizeof(CellNode<D>)) + i * sizeof(Cell<D>));
++	size_t available, total;
++	skycell_bench::check(cudaMemGetInfo(&available, &total));
++	m.bytes_device_used = std::max(m.bytes_device_used, total - available);
++#endif
++	if (i > 0) {
++#ifndef SKYRAY_TIMING
++		skycell_bench::start_event();
++#endif
+ 		thrust::copy(d_result.begin(), d_result.end(), results.begin());
++#ifndef SKYRAY_TIMING
++		m.time_device_host += skycell_bench::time_event();
++		m.bytes_device_host += i * sizeof(Cell<D>);
++#endif
++	}
+ 
+ 	return results;
+ }
+diff --git a/Timer.cpp b/Timer.cpp
+--- a/Timer.cpp
++++ b/Timer.cpp
+@@ -1,3 +1,4 @@
++#ifndef SKYRAY_TIMING
+ #include "Timer.h"
+ 
+ std::chrono::time_point<std::chrono::system_clock> Timer::t1;
+@@ -51,3 +52,5 @@ double Timer::time2()
+ {
+ 	return d2;
+ }
++
++#endif
+diff --git a/Utils.cuh b/Utils.cuh
+--- a/Utils.cuh
++++ b/Utils.cuh
+@@ -45,7 +45,7 @@ struct CellComparer
+ 
+ 	__host__ __device__
+ 
+-	CellNode<D> operator()(CellNode<D>& ca, CellNode<D>& cb)
++	CellNode<D> operator()(const CellNode<D>& ca, CellNode<D> cb) const
+ 	{
+ 		bool is_dom = true;
+ 		for (int i = 0; i < D; ++i)
+@@ -84,7 +84,7 @@ struct CellComparer2
+ {
+ 	__host__ __device__
+ 
+-	CellNode<D> operator()(CellNode<D>& ca, CellNode<D>& cb)
++	CellNode<D> operator()(const CellNode<D>& ca, CellNode<D> cb) const
+ 	{
+ 		for (int i = 0; i < D; ++i)
+ 		{
+@@ -104,7 +104,7 @@ struct CellComparer3
+ {
+ 	__host__ __device__
+ 
+-	CellNode<D> operator()(CellNode<D>& ca, CellNode<D>& cb)
++	CellNode<D> operator()(const CellNode<D>& ca, CellNode<D> cb) const
+ 	{
+ 		for (int i = 0; i < D; ++i)
+ 		{
+@@ -127,7 +127,7 @@ struct CellPermutation
+ 
+ 	__host__ __device__
+ 
+-	bool operator()(CellNode<D>& l, CellNode<D>& r)
++	bool operator()(const CellNode<D>& l, const CellNode<D>& r) const
+ 	{
+ 		for (int i = _p; i < D; ++i)
+ 		{
+@@ -148,7 +148,7 @@ struct Dominater
+ {
+ 	__host__ __device__
+ 
+-	bool operator()(const CellNode<D>& p)
++	bool operator()(const CellNode<D>& p) const
+ 	{
+ 		if (!p.dominater.isFilled)
+ 			return false;
+@@ -173,7 +173,7 @@ struct Cleaner
+ 
+ 	__host__ __device__
+ 
+-	CellNode<D> operator()(CellNode<D>& p)
++	CellNode<D> operator()(CellNode<D> p) const
+ 	{
+ 		if (p.previous_dominater.isFilled == false)
+ 			return p;

@@ -1,0 +1,11 @@
+function(skyline_observe_teams target)
+  if(SKYRAY_PROFILE STREQUAL "timing")
+    return()
+  endif()
+  if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU" AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_sources(${target} PRIVATE "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/teams.cpp")
+    target_compile_definitions(${target} PRIVATE SKYLINE_GOMP)
+    target_link_options(${target} PRIVATE "LINKER:--wrap=GOMP_parallel"
+      "LINKER:--wrap=GOMP_parallel_loop_nonmonotonic_dynamic")
+  endif()
+endfunction()

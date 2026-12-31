@@ -1,0 +1,28 @@
+# Include before project() so an in-source configuration stops before compiler probes.
+get_filename_component(skyline_root "${CMAKE_CURRENT_LIST_DIR}/.." REALPATH)
+get_filename_component(skyline_build "${CMAKE_CURRENT_BINARY_DIR}" REALPATH)
+file(RELATIVE_PATH skyline_relative "${skyline_root}" "${skyline_build}")
+if(skyline_relative STREQUAL "" OR skyline_relative MATCHES "^(src|include)(/|$)")
+  message(FATAL_ERROR "Configure outside the source directories, for example with -B ${skyline_root}/build/cmake")
+endif()
+
+set(SKYRAY_PROFILE "default" CACHE STRING "default, timing or diagnostic")
+if(NOT SKYRAY_PROFILE MATCHES "^(default|timing|diagnostic)$")
+  message(FATAL_ERROR "Unknown SKYRAY_PROFILE")
+endif()
+if(DEFINED SKYRAY_BINARY_PROFILE AND NOT SKYRAY_BINARY_PROFILE STREQUAL SKYRAY_PROFILE)
+  message(FATAL_ERROR "Use a separate build directory for each profile")
+endif()
+set(SKYRAY_BINARY_PROFILE "${SKYRAY_PROFILE}" CACHE INTERNAL "Build directory profile")
+if(NOT SKYRAY_PROFILE STREQUAL "default")
+  string(TOUPPER "${SKYRAY_PROFILE}" profile_name)
+  add_compile_definitions(SKYRAY_${profile_name})
+  if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "$<1:${skyline_root}/bin/${SKYRAY_PROFILE}>")
+  endif()
+endif()
+
+if(NOT CMAKE_RUNTIME_OUTPUT_DIRECTORY)
+  # A generator expression keeps multi-configuration builds in the same bin directory.
+  set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "$<1:${skyline_root}/bin>")
+endif()

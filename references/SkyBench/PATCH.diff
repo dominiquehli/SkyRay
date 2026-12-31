@@ -1,0 +1,192 @@
+diff --git a/src/bskytree/parallel_bskytree.cpp b/src/bskytree/parallel_bskytree.cpp
+--- a/src/bskytree/parallel_bskytree.cpp
++++ b/src/bskytree/parallel_bskytree.cpp
+@@ -17,6 +17,7 @@
+ #endif
+ 
+ #include <cassert>
++#include <atomic>
+ 
+ #include "common/common.h"
+ #include "util/timing.h"
+@@ -69,8 +70,12 @@ void ParallelBSkyTree::BSkyTreeS_ALGO() {
+ 
+ //  initProfiler();
+   vector<TUPLE_S> &S = data_; // Alias
+-  volatile bool *const dead = new bool[S.size()];
+-  memset( const_cast<bool*>(dead), 0, sizeof(bool) * S.size() );
++  // Each worker owns a head. The common tail stays read-only until the join.
++  // Concurrent promotions of the same row are merged by PID below.
++  vector<std::atomic_bool> dead(S.size());
++  for (auto &bit : dead) {
++    bit.store(false, std::memory_order_relaxed);
++  }
+   int head = 1; // always points to the 1st tuple after confirmed heads
+   int tail = S.size() - 1; // always points to the last (active) tuple
+   while ( head < tail ) {
+@@ -82,7 +87,7 @@ void ParallelBSkyTree::BSkyTreeS_ALGO() {
+       for (uint32_t th = p_head; th <= p_htail; ++th) { // th -> temporal head
+         int cur = p_htail + 1;
+         while ( cur <= p_tail ) {
+-          if ( dead[cur] ) {
++          if ( dead[cur].load(std::memory_order_relaxed) ) {
+             ++cur;
+             continue;
+           }
+@@ -92,11 +97,11 @@ void ParallelBSkyTree::BSkyTreeS_ALGO() {
+ 
+             const int dt_test = DT_dvc( S[th], S[cur] );
+             if ( dt_test == DOM_LEFT ) {
+-              dead[cur] = true;
++              dead[cur].store(true, std::memory_order_relaxed);
+ //            S[cur++] = S[tail--]; no compression because of multi-threading
+               cur++;
+             } else if ( dt_test == DOM_RIGHT ) {
+-              dead[cur] = true;
++              dead[cur].store(true, std::memory_order_relaxed);
+               S[th] = S[cur];
+               cur = p_htail + 1;
+ //            S[cur] = S[tail--]; no compression because of multi-threading
+@@ -165,7 +170,6 @@ void ParallelBSkyTree::BSkyTreeS_ALGO() {
+   for (uint32_t i = 0; i <= tail; ++i) {
+     skyline_.push_back( S[i].pid );
+   }
+-  delete [] dead;
+ }
+ 
+ /*
+@@ -176,10 +180,11 @@ void ParallelBSkyTree::BSkyTreeS_ALGO() {
+ void ParallelBSkyTree::DoPartioning() {
+   const uint32_t pruned = SHIFTS[NUM_DIMS] - 1;
+   const TUPLE_S &pivot = data_[0];
+-  for (uint32_t i = 1; i < data_.size(); ++i) {
++  // A moved tail row has not yet been compared with the pivot.
++  for (uint32_t i = 1; i < data_.size();) {
+     if ( EqualityTest( pivot, data_[i] ) ) {
+       eqm_.push_back( data_[i].pid );
+-      data_[i] = data_.back();
++      if (i + 1 < data_.size()) data_[i] = data_.back();
+       data_.pop_back();
+       continue;
+     }
+@@ -187,8 +192,9 @@ void ParallelBSkyTree::DoPartioning() {
+     if ( lattice < pruned ) {
+       assert( !DominateLeft( pivot, data_[i] ) );
+       data_[i].partition = lattice;
++      ++i;
+     } else {
+-      data_[i] = data_.back();
++      if (i + 1 < data_.size()) data_[i] = data_.back();
+       data_.pop_back();
+     }
+   }
+diff --git a/src/common/common.h b/src/common/common.h
+--- a/src/common/common.h
++++ b/src/common/common.h
+@@ -138,14 +138,23 @@ typedef struct EPTUPLE: STUPLE {
+     return false; // points are equal (by relation < ).
+   }
+ 
+-  /* (NUM_DIMS << NUM_DIMS) denotes that a
+-   * point is pruned (level with all bits set).
+-   */
++  // Legal keys are bounded by ((D + 1) << D) - 1 for the supported widths.
++  static_assert(NUM_DIMS > 0 && NUM_DIMS <= 26, "Invalid Hybrid partition width");
++  // A marker must sort last but still expose the original zero low bits to peer scans.
++  static constexpr uint32_t pruned = uint32_t(NUM_DIMS + 1) << NUM_DIMS;
+   inline void markPruned() {
+-    partition = NUM_DIMS << NUM_DIMS;
++#pragma omp atomic write
++    partition = pruned;
++  }
++  // Peers may see the marker immediately. The sort runs after the OpenMP join.
++  inline uint32_t partition_value() const {
++    uint32_t value;
++#pragma omp atomic read
++    value = partition;
++    return value;
+   }
+   inline bool isPruned() const {
+-    return partition == NUM_DIMS << NUM_DIMS;
++    return partition_value() == pruned;
+   }
+ 
+   /* Can skip other partition if there are bits that he has
+@@ -155,13 +164,13 @@ typedef struct EPTUPLE: STUPLE {
+   }
+ 
+   inline uint32_t getLevel() const {
+-    return partition >> NUM_DIMS;
++    return partition_value() >> NUM_DIMS;
+   }
+   inline uint32_t getPartition() const {
+-    return partition & ALL_ONES;
++    return partition_value() & ALL_ONES;
+   }
+   inline void setPartition(const uint32_t p_bitmap) {
+-    partition = (__builtin_popcount(p_bitmap) << NUM_DIMS) | p_bitmap;
++    partition = (uint32_t(__builtin_popcount(p_bitmap)) << NUM_DIMS) | p_bitmap;
+   }
+ } PTUPLE2;
+ 
+diff --git a/src/common/pq_filter.h b/src/common/pq_filter.h
+--- a/src/common/pq_filter.h
++++ b/src/common/pq_filter.h
+@@ -59,7 +59,7 @@ public:
+ template<typename T>
+ uint32_t PQFilter::Execute( T* data, const uint32_t n, const uint32_t pq_size,
+     const uint32_t num_threads ) {
+-  PQ * const PQs_ = new PQ[num_threads];
++  vector<PQ> PQs_(num_threads);
+ 
+   /* Init all threads to first q_size points and score them. */
+   for (uint32_t i = 0; i < pq_size; ++i) {
+diff --git a/src/hybrid/hybrid.cpp b/src/hybrid/hybrid.cpp
+--- a/src/hybrid/hybrid.cpp
++++ b/src/hybrid/hybrid.cpp
+@@ -215,14 +215,14 @@ void inline Hybrid::compare_to_skyline_points( EPTUPLE &t ) {
+ void inline Hybrid::update_partition_map( const uint32_t start, const uint32_t end ) {
+   /* Remove sentinel and recall id, start of last partition. */
+   part_map_.pop_back();
+-  uint32_t last_val = part_map_.at( part_map_.size() - 1 ).first;
+-  uint32_t part_start = part_map_.at( part_map_.size() - 1 ).second;
++  uint32_t last_val = part_map_.empty() ? 0 : part_map_.back().first;
++  uint32_t part_start = part_map_.empty() ? 0 : part_map_.back().second;
+ 
+   /* Iterate all new points to find partitions. */
+   for (uint32_t i = start; i < end; ++i) {
+ 
+     /* New partition if id doesn't match previous. */
+-    if ( data_[i].getPartition() != last_val ) {
++    if ( part_map_.empty() || data_[i].getPartition() != last_val ) {
+       last_val = data_[i].getPartition();
+       part_start = i;
+       part_map_.push_back( pair<uint32_t, uint32_t>( last_val, i ) );
+@@ -240,7 +240,7 @@ void inline Hybrid::update_partition_map( const uint32_t start, const uint32_t e
+   }
+ 
+   /* Replace sentinel at end. */
+-  part_map_.push_back( pair<uint32_t, uint32_t>( 0, end + 1 ) );
++  part_map_.push_back( pair<uint32_t, uint32_t>( 0, end ) );
+ }
+ 
+ /**
+@@ -267,8 +267,7 @@ int Hybrid::skyline() {
+   start = 0;
+ 
+   /* Init partition map. Consists of pairs: ( bitmap, start index in D ). */
+-  part_map_.push_back( pair<uint32_t, uint32_t>( data_[0].getPartition(), 0 ) ); //first part.
+-  part_map_.push_back( pair<uint32_t, uint32_t>( data_[0].getPartition(), 1 ) ); //sentinel
++  part_map_.push_back( pair<uint32_t, uint32_t>( 0, 0 ) ); // exclusive end
+ 
+   // D[next] = tuple to be considered next
+   while ( start < n_ ) {
+@@ -283,7 +282,7 @@ int Hybrid::skyline() {
+ 
+ #pragma omp parallel for schedule(dynamic, 16) default(shared) private(i)
+     for (i = start; i < stop; ++i) {
+-      compare_to_skyline_points( data_[i] );
++      if (head) compare_to_skyline_points( data_[i] );
+     } // END PARALLEL FOR
+     UPD_PROFILER( "11 phaseI" );
+ 
