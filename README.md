@@ -4,6 +4,34 @@ SkyRay computes exact skylines using NVIDIA hardware ray tracing. It minimizes a
 
 The source is in `src/`, shared headers are in `include/`, and the synthetic data generator is in `workloads/syndata/`.
 
+## Run a query
+
+Pass a headerless CSV of finite numeric coordinates. The CLI detects the
+width and uses the main experimental settings for binary32 input.
+
+```sh
+bin/skyray points.csv
+```
+
+| Input width | Method | Defaults |
+| --- | --- | --- |
+| 3 | Adaptive | `--sample-size 4096 --cutoff 64` |
+| 4 and above | Sample-Selective with Grouped Ray Tracing | `--sample-size 256 --prune single --bundle 16 --projections 8 --refine` |
+
+Both use seed 15485863. Explicit `--method adaptive` and
+`--method sample-selective` select the same defaults. The input must have
+at least three columns. An empty file defaults to the 3D method unless a
+high-dimensional method or grouping option is supplied.
+
+Explicit options take precedence. In Sample-Selective, `--bundle 0` selects
+point traversal, which can be much slower on high-dimensional inputs.
+`--sample-size 0` skips sampling. `--no-refine` disables the refinement
+stage. Refinement defaults to on for single pruning and is incompatible
+with the other pruning modes. To request the previous point configuration,
+use `--method sample-selective --sample-size 4096 --bundle 0 --no-refine`.
+For high-dimensional rank, double or IQR input, select a compatible method
+explicitly, for example `--method selective --double`.
+
 ## C++ API input contract
 
 Callers of both `SkyRay<T>::build` overloads must supply finite coordinates in
@@ -16,9 +44,9 @@ still apply. The CSV loader rejects non-finite fields during parsing.
 
 ### Adaptive and sample refinement
 
-The library and CLI default to Sample-GPU with a sample cap of 4096,
-seed 15485863, an Adaptive cutoff of 11 and refinement off. The formal
-3D profile explicitly selects Adaptive with cutoff 64. CPU Floyd sampling
+The C++ API retains its defaults of Sample-GPU with a sample cap of 4096,
+seed 15485863, an Adaptive cutoff of 11 and refinement off. The CLI uses
+the width-dependent settings above. CPU Floyd sampling
 preserves draw order. If a completed prefix first has more than 96 skyline
 points, Direct Adaptive recomputes the whole sample skyline on the GPU
 using one warp per target. IQR keeps the CPU sweep. Only the final sample
@@ -26,8 +54,8 @@ skyline size determines the pruning branch. Values above the selected
 cutoff use RT and all other sizes use CUDA. Both feed an exact OptiX
 residual query. User-specified sizes, seeds and cutoffs remain available.
 
-For float Direct `sample-selective` with `--prune single`, enable
-`--refine` or set `Options::refine` to true. Point and grouped queries
+For float Direct Sample-Selective with single pruning, C++ callers
+can enable refinement by setting `Options::refine` to true. Point and grouped queries
 share the same front end. A positive bundle additionally enables grouped
 geometry and exact uniform-tile verification. A zero sample skips both
 witness stages. Supplied-sample audits are incompatible with refinement.
@@ -71,7 +99,7 @@ bin/synthdata UI 3 1000000 float > points.csv
 bin/skyray points.csv --output first.ids --warm-output retained.ids
 ```
 
-The second command runs the first query and a fresh query on the retained index. Each ID file contains one original row ID per line. The default method for three-dimensional data is Sample-GPU using binary32 Direct Encoding. Run `bin/skyray --help` for method and input options. The generator's [batch script](workloads/syndata/gen.sh) produces the specified matrix of synthetic datasets under `workloads/syndata/<precision>/`.
+The second command runs the first query and a fresh query on the retained index. Each ID file contains one original row ID per line. The default 3D method is Adaptive using binary32 Direct Encoding. Run `bin/skyray --help` for method and input options. The generator's [batch script](workloads/syndata/gen.sh) produces the specified matrix of synthetic datasets under `workloads/syndata/<precision>/`.
 
 ## Code and licensing
 

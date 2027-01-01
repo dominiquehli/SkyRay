@@ -12,13 +12,16 @@ using skyline_bench::Clock;
 
 struct Arguments : skyline_bench::Arguments {
   skyray::Options options;
+  bool sample_specified = false;
+  bool bundle_specified = false;
+  bool refine_specified = false;
 };
 
 Arguments parse_skyray(int argc, char **argv) {
   Arguments args;
   bool high = false;
   args.algorithm = "skyray";
-  args.variant = "sample-gpu";
+  args.options.cutoff = 64;
   skyline_bench::parse(args, argc, argv, [&](const std::string &key, int &i) {
     if (key == "--iqr") {
       args.options.iqr = true;
@@ -38,8 +41,9 @@ Arguments parse_skyray(int argc, char **argv) {
       else args.options.ordered = true;
       return true;
     }
-    if (key == "--refine") {
-      args.options.refine = true;
+    if (key == "--refine" || key == "--no-refine") {
+      args.refine_specified = true;
+      args.options.refine = key == "--refine";
       high = true;
       return true;
     }
@@ -50,11 +54,13 @@ Arguments parse_skyray(int argc, char **argv) {
     if (++i == argc) throw std::invalid_argument("Missing value for " + key);
     const std::string value = argv[i];
     if (key == "--method") {
-      args.options.method = skyray::parse_method(value);
       args.variant = value;
+      args.options.method = skyray::parse_method(value);
     } else if (key == "--sample-size") {
+      args.sample_specified = true;
       args.options.sample_size = skyline_bench::unsigned_value<unsigned>(value);
     } else if (key == "--bundle") {
+      args.bundle_specified = true;
       high = true;
       args.options.bundle = skyline_bench::unsigned_value<unsigned>(value);
     } else if (key == "--projections") {
@@ -77,14 +83,35 @@ Arguments parse_skyray(int argc, char **argv) {
     } else return false;
     return true;
   });
+  if (high && args.variant.empty()) {
+    args.variant = "sample-selective";
+    args.options.method = skyray::Method::SampleSelective;
+  }
   if (high && args.variant != "sample-selective") throw std::invalid_argument("Expected sample-selective");
+  return args;
+}
+
+void configure(Arguments &args, int width) {
+  if (args.variant.empty()) {
+    args.variant = width == 3 ? "adaptive" : "sample-selective";
+    args.options.method = skyray::parse_method(args.variant);
+  }
+  if (args.options.method == skyray::Method::SampleSelective) {
+    if (args.use_double || args.options.rank || args.options.iqr) {
+      throw skyline_bench::Unsupported("sample-selective requires float Direct Encoding. "
+                                       "For high-dimensional rank, double or IQR use --method selective");
+    }
+    // Zero explicitly disables sampling or grouping. Resolve only omitted options.
+    if (!args.sample_specified) args.options.sample_size = 256;
+    if (!args.bundle_specified) args.options.bundle = 16;
+    if (!args.refine_specified) args.options.refine = args.options.prune == skyray::Prune::Single;
+  }
   const bool sampled = args.variant == "sample" || args.variant == "sample-gpu" ||
                        args.variant == "adaptive" || args.variant == "direct-cuda";
   const bool high_sample = args.variant == "sample-selective" &&
       (args.options.sample_size || (args.options.prune != skyray::Prune::Single && args.options.sample_size_first));
   args.policy = high_sample || (sampled && args.options.sample_size) ? "retained_residual" : "retained_geometry";
   if (uses_projection(args.options.method)) args.options.limit_query = args.limit;
-  return args;
 }
 
 bool retained_stage(const std::string &name, skyray::Method method, bool direct) {
@@ -143,6 +170,7 @@ void run_skyray(Arguments &args) {
   const auto cold = Clock::now();
   skyline_bench::Input<T> input(args);
   const int width = input.width() ? input.width() : uses_projection(args.options.method) ? 4 : 3;
+  configure(args, width);
   if (width > 1024 && (args.variant == "aggregate" || args.variant == "aggregate-bounded"))
     throw skyline_bench::Unsupported("Aggregate supports at most 1024 dimensions");
   if (width < 3 || ((width == 3) == uses_projection(args.options.method))) {
@@ -169,10 +197,8 @@ void run_skyray(Arguments &args) {
     std::cout << "encoding=" << (aggregate ? "integer-aggregate" : (args.use_double || args.options.rank) ? "rank" : "direct") << '\n';
     if (args.options.iqr) std::cout << "iqr=1\n";
     if (args.variant == "sample-selective") {
-#if defined(SKYRAY_TIMING) || defined(SKYRAY_DIAGNOSTIC)
       std::cout << "projection_cap=" << args.options.projections << '\n';
       if (!algorithm.metrics().count("bundle")) std::cout << "bundle=" << args.options.bundle << '\n';
-#endif
       if (args.options.refine) std::cout << "refine=1\n";
       const char *names[] = {"single", "union", "fused", "split", "reduced"};
       std::cout << "prune=" << names[static_cast<int>(args.options.prune)] << "\nnested=" << args.options.nested
@@ -207,10 +233,13 @@ struct skyline_bench::Driver<skyray::SkyRay> {
       std::cout << "  [--rank | --iqr] [--method NAME] [--sample-size N] [--seed N] [--cutoff N]\n"
                    "  --iqr uses sampled quartile bounds for float Direct Encoding.\n"
                    "  [--check-tiles] [--bundle N] [--projections K]\n"
-                   "  [--prune single|union|fused|split|reduced] [--nested] [--ordered] [--refine] [--sample-size-first N]\n"
+                   "  [--prune single|union|fused|split|reduced] [--nested] [--ordered] [--refine | --no-refine] [--sample-size-first N]\n"
                    "Coordinates: float/direct (default), --rank for float/rank, --double for double/rank; aggregate uses integer keys.\n"
-                   "3D: basic, basic-compact, sample, basic-gpu, sample-gpu (default), direct-cuda, adaptive\n"
-                   "High-D: fixed, selective, sample-selective, aggregate, aggregate-bounded\n";
+                   "3D: adaptive (default), basic, basic-compact, sample, basic-gpu, sample-gpu, direct-cuda\n"
+                   "D>=4: sample-selective (default), fixed, selective, aggregate, aggregate-bounded\n"
+                   "Defaults for adaptive: --sample-size 4096 --cutoff 64\n"
+                   "Defaults for sample-selective: --sample-size 256 --prune single --bundle 16 --projections 8 --refine\n"
+                   "Sample seed: 15485863. Use --bundle 0 for points or --no-refine to disable refinement.\n";
       return;
     }
     auto args = parse_skyray(argc, argv);

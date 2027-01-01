@@ -11,7 +11,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0,str(HERE.parent))
 from checks import digest, metrics, need, refcheck
 from plan import REGISTRY, VALIDATION, read, write
-from settings import PARALLEL_THREADS
+from settings import BUNDLE, CUTOFF, DIRECT_SAMPLE, GROUP_SAMPLE, PARALLEL_THREADS, PROJECTIONS, SEED
 from validation.profile_check import validate_fields
 
 FIXTURES = VALIDATION/'fixtures'
@@ -62,7 +62,7 @@ def run(binaries, profile, out, group, synthetic):
         answers[tag]=(src,ans)
         return src,ans
 
-    def trial(exe,tag,d,threads=1,flags=(),observed=False):
+    def trial(exe,tag,d,threads=1,flags=(),observed=False,options=None):
         program=binaries/exe
         key=exe.rsplit('-',1)[0] if exe.rsplit('-',1)[-1].isdigit() else exe
         checked.add(exe)
@@ -88,12 +88,18 @@ def run(binaries, profile, out, group, synthetic):
                 if exe!=key or key.startswith('skyalign'):
                     expected['compiled_d']=d
                 if key=='skyray':
-                    expected.update(variant=flags[1],encoding='direct')
-                    if d==3:
-                        expected['cutoff']=int(flags[flags.index('--cutoff')+1])
-                        expected['rt_prune']=int(float(info['sample_skyline_n'])>expected['cutoff'])
+                    expected['encoding']='direct'
+                    if options is not None:
+                        expected.update(options)
+                        if '--no-refine' in flags:
+                            need(info.get('refine','0')=='0','Refinement override ignored')
                     else:
-                        expected['refine']=1
+                        expected['variant']=flags[1]
+                        if d==3:
+                            expected['cutoff']=int(flags[flags.index('--cutoff')+1])
+                            expected['rt_prune']=int(float(info['sample_skyline_n'])>expected['cutoff'])
+                        else:
+                            expected['refine']=1
                 validate_fields(info,profile,'native' if key=='skyray' else ('gpu' if group=='assert' else group),expected,'--check-tiles' in flags)
             except (KeyError,ValueError) as exc:
                 reason=str(exc)
@@ -118,6 +124,18 @@ def run(binaries, profile, out, group, synthetic):
         record['review']='documented case' if observed else 'exact required'
         records.append(record)
 
+    if group in ('cli','gpu'):
+        adaptive=dict(variant='adaptive',sample_size=DIRECT_SAMPLE,sample_seed=SEED,cutoff=CUTOFF)
+        grouped=dict(variant='sample-selective',sample_size=GROUP_SAMPLE,sample_seed=SEED,
+                     prune='single',bundle=BUNDLE,projection_cap=PROJECTIONS,refine=1)
+        trial('skyray','default_3d',3,options=adaptive)
+        trial('skyray','default_4d',4,options=grouped)
+        trial('skyray','default_15d',15,flags=['--method','sample-selective'],options=grouped)
+        trial('skyray','override_3d',3,flags=['--cutoff','0','--sample-size','17','--seed','7'],
+              options=dict(adaptive,cutoff=0,sample_size=17,sample_seed=7))
+        trial('skyray','point_4d',4,flags=['--bundle','0','--method','sample-selective',
+              '--sample-size','0','--no-refine'],options=dict(variant='sample-selective',bundle=0,
+              sample_size=0,query_policy='retained_geometry'))
     if group=='cpu':
         for alg in ('bskytree-s','bskytree-p'):
             trial(alg,'cos',3)
@@ -162,8 +180,8 @@ def run(binaries, profile, out, group, synthetic):
             bad.write_text(('0,'*(20 if exe=='skyalign' else 32)+'0\n')*2)
             result=sp.run([binaries/exe,bad,'--input-type','binary32'],capture_output=True,env=env)
             need(result.returncode!=0 and b'UNSUPPORTED' in result.stderr,exe+' width not rejected')
-    else:
-        raise ValueError('Expected cpu, gpu or assert')
+    elif group!='cli':
+        raise ValueError('Expected cpu, gpu, cli or assert')
     write(out/'checks.csv',records,list(dict.fromkeys(k for row in records for k in row)))
     print(profile,group,len(checked),'operators',Counter(r['status'] for r in records))
     unexpected=[(r['executable'],r['case'],r['status'],r['reason']) for r in records
@@ -174,6 +192,6 @@ def run(binaries, profile, out, group, synthetic):
 
 if __name__=='__main__':
     if len(sys.argv) not in (5,6):
-        sys.exit('regression.py BIN PROFILE OUTPUT cpu|gpu|assert [SYNTHETIC_DIR]')
+        sys.exit('regression.py BIN PROFILE OUTPUT cpu|gpu|cli|assert [SYNTHETIC_DIR]')
     run(Path(sys.argv[1]).resolve(),sys.argv[2],Path(sys.argv[3]).resolve(),sys.argv[4],
         Path(sys.argv[5]).resolve() if len(sys.argv)==6 else None)

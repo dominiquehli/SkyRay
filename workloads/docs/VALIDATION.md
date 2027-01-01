@@ -60,6 +60,12 @@ python3 -B "$V/regression.py" build/checked/bin timing build/checks/assert asser
 bash "$V/kernels.sh" build/checks/kernels
 ```
 
+To run only the CLI default and override checks with the Timing build,
+use `python3 -B workloads/experiments/validation/regression.py build/profiles-make/timing/native/bin timing build/checks/cli cli` with a fresh output directory.
+These checks compare first and retained IDs with the independent oracle
+on small inputs, including the 3D and 4D boundary, a 15D method-only
+invocation and explicit zeros for sample size and bundle.
+
 The GPU checks cover the formal Adaptive cutoff of 64, a manual cutoff
 of 11, and refined grouped queries. Diagnostic verifies every hit word,
 including empty slots, tails and exact identical-row flags. The protocol

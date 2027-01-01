@@ -134,9 +134,10 @@ profile, executable, arguments, precision and coverage.
 | 3D | `--method adaptive --sample-size 4096 --seed 15485863 --cutoff 64` |
 | 4D and above | `--method sample-selective --sample-size 256 --seed 15485863 --prune single --bundle 16 --projections 8 --refine` |
 
-Both use one host thread and `--input-type binary32`. The 3D CLI default is
-Sample-GPU. The configuration matrix explicitly selects Adaptive in 3D and
-Grouped Ray Tracing in higher dimensions. Neither main method requests
+Both use one host thread and `--input-type binary32`. The CLI chooses
+these methods and parameters from the input width when invoked as
+`bin/skyray FILE`. The benchmark still passes all main settings explicitly.
+Use `--bundle 0` for the point ablation or `--no-refine` to disable refinement. Neither main method requests
 Rank, double or IQR. Ablation and diagnostic roles cannot replace the main
 method. The four SDI operators use `--input-type binary32 --double` with
 exact widening in Build. BSkyTree uses double coordinates. SkyBench,
@@ -145,7 +146,7 @@ both SkyAlign versions and the 3D SkyCell operator use float. SkyCell uses
 
 [The release settings](../experiments/settings.py) supply the generator and runner with
 the same arguments. Adaptive retains its API default cutoff of 11 for
-callers that do not override it. The benchmark always specifies 64.
+callers that do not override it. The CLI defaults to 64 and the benchmark specifies it explicitly.
 The independent prefix limit of 96 controls only sample skyline computation.
 The Direct-CUDA ablation still queries the survivors with OptiX.
 
